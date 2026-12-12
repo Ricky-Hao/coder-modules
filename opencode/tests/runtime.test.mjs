@@ -2,17 +2,17 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import net from "node:net";
-import { createHash } from "node:crypto";
-import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
-import { createSharedAcpRuntime, createAgentRegistry } from "../scripts/node_modules/acpx/dist/runtime.js";
 import { TaskStore } from "../scripts/task.mjs";
 import { TaskWorker } from "../scripts/task-worker.mjs";
-import { createTaskRuntime, cancelTask } from "../scripts/task-acp.mjs";
 import { readyTask } from "./task-fixture.mjs";
 
-test("pinned runtime: closeStream retains IPC/result, journal output and canonical failure, no owner-exit wait", { timeout: 30000 }, async () => {
+const require = createRequire(new URL("../scripts/package.json", import.meta.url));
+const { createSharedAcpRuntime, createAgentRegistry } = await import(pathToFileURL(require.resolve("acpx/runtime")));
+
+test("pinned runtime: closeStream retains result and journal, and immediate turn.cancel prevents prompting", { timeout: 30000 }, async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "pinned-thin-")); fs.chmodSync(base, 0o700);
   const previous = { ...process.env }; process.env.HOME = base; process.env.TASK_FIXTURE_LOG = path.join(base, "executions");
   const store = new TaskStore(base), runtimes = [], handles = [];
@@ -27,7 +27,7 @@ test("pinned runtime: closeStream retains IPC/result, journal output and canonic
       const task = readyTask(store, { key, prompt }), runtime = create(), start = runtime.startTurn.bind(runtime);
       runtime.startTurn = (input) => {
         const turn = start(input), close = turn.closeStream.bind(turn);
-        turn.closeStream = async () => { closes++; await close(); assert.equal((await turn.events.next()).done, true); };
+        turn.closeStream = async () => { closes++; await close(); assert.equal((await turn.events[Symbol.asyncIterator]().next()).done, true); };
         return turn;
       };
       const worker = new TaskWorker(store, { runtime, pollMs: 20 });
@@ -47,47 +47,16 @@ test("pinned runtime: closeStream retains IPC/result, journal output and canonic
     await assert.rejects(async () => {
       for await (const event of observer.watchSession({ handle, cursor: "invalid", signal: AbortSignal.timeout(1000) })) void event;
     }, (error) => error.code === "WATCH_CURSOR_INVALID");
+    const turn = observer.startTurn({ handle, text: "must never prompt", mode: "prompt", requestId: "cancel-immediately" });
+    assert.equal(turn.requestId, "cancel-immediately");
+    await turn.closeStream();
+    await turn.cancel();
+    assert.equal((await turn.result).status, "cancelled");
     assert.equal(fs.readFileSync(process.env.TASK_FIXTURE_LOG, "utf8").trim().split("\n").length, 3);
   } finally {
     const cleanup = create(); for (const handle of handles) await cleanup.close({ handle, reason: "fixture cleanup" }).catch(() => {});
     await Promise.all(runtimes.map((runtime) => runtime.shutdown()));
     for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key]; Object.assign(process.env, previous);
     fs.rmSync(base, { recursive: true, force: true });
-  }
-});
-
-test("pinned cancel: fixed socket/UID/generation and response identity; only original request", async () => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "cancel-proof-")), previous = process.env.HOME; process.env.HOME = base;
-  const digest = (value, count) => createHash("sha256").update(value).digest("hex").slice(0, count);
-  const recordId = "synthetic-owner-record", queues = path.join(base, ".acpx/queues"), socketDir = `/tmp/acpx-${digest(base, 10)}`;
-  fs.mkdirSync(queues, { recursive: true, mode: 0o700 }); fs.mkdirSync(socketDir, { mode: 0o700 });
-  const socketPath = path.join(socketDir, digest(recordId, 24) + ".sock"), file = path.join(queues, digest(recordId, 24) + ".lock");
-  const startTicks = fs.readFileSync("/proc/self/stat", "utf8").split(") ").at(-1).trim().split(/\s+/)[19];
-  const owner = { sessionId: recordId, pid: process.pid, ownerGeneration: 1, queueDepth: 0,
-    createdAt: new Date().toISOString(), heartbeatAt: new Date().toISOString(), socketPath,
-    processIdentity: { kind: "linux-proc", bootId: fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
-      pidNamespace: fs.readlinkSync("/proc/self/ns/pid"), timeNamespace: fs.readlinkSync("/proc/self/ns/time"), startTicks } };
-  fs.writeFileSync(file, JSON.stringify(owner), { mode: 0o600 }); const before = fs.readFileSync(file), received = []; let generation = 1;
-  const server = net.createServer((socket) => socket.on("data", (data) => {
-    const message = JSON.parse(data); received.push(message);
-    socket.end(JSON.stringify({ type: "cancel_result", requestId: message.requestId, ownerGeneration: generation, cancelled: true }) + "\n");
-  }));
-  await new Promise((resolve) => server.listen(socketPath, resolve));
-  const record = { cwd: base, sessionKey: "original-session", requestId: "original-request", permissions: { mode: "deny-all", policy: {} },
-    model: { id: "fixture/test" }, modelConfig: "/missing-config", modelProfile: "external",
-    handle: { backend: "acpx-shared", cwd: base, sessionKey: "original-session", acpxRecordId: recordId } };
-  const runtime = createTaskRuntime(base, record);
-  try {
-    assert.equal(await cancelTask(record), true); generation = 2;
-    await assert.rejects(cancelTask(record), /CANCEL_UNCONFIRMED/);
-    await assert.rejects(runtime.cancelRequest({ handle: record.handle, requestId: "other" }), /SESSION_IDENTITY_CONFLICT/);
-    assert.throws(() => cancelTask({ ...record, requestId: undefined }), /SESSION_IDENTITY_CONFLICT/);
-    fs.writeFileSync(file, JSON.stringify({ ...owner, socketPath: "/untrusted/socket" }));
-    await assert.rejects(cancelTask(record), /UNSAFE_OWNER_SOCKET/); fs.writeFileSync(file, before);
-    assert.equal(received.length, 2); assert.ok(received.every((message) => message.type === "cancel_prompt" && message.targetRequestId === record.requestId));
-    assert.deepEqual(fs.readFileSync(file), before);
-  } finally {
-    await runtime.shutdown(); await new Promise((resolve) => server.close(resolve)); fs.rmSync(socketDir, { recursive: true }); fs.rmSync(base, { recursive: true });
-    if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous;
   }
 });

@@ -33,7 +33,7 @@ variable "dedicated_volume" {
 }
 
 variable "release" {
-  description = "Optional complete reviewed release override. Null uses the pinned public release; all three fields must be changed together."
+  description = "Optional reviewed official OpenCode release override. Null uses the module pin."
   type = object({
     tag    = string
     asset  = string
@@ -42,11 +42,11 @@ variable "release" {
   default = null
   validation {
     condition = var.release == null ? true : (
-      can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+-ricky\\.[1-9][0-9]*$", var.release.tag)) &&
-      var.release.asset == "opencode-linux-x64-baseline-${var.release.tag}.tar.gz" &&
+      can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+$", var.release.tag)) &&
+      var.release.asset == "opencode-linux-x64-baseline.tar.gz" &&
       can(regex("^[0-9a-f]{64}$", var.release.sha256))
     )
-    error_message = "Provide the complete fixed tag, matching Linux x64 baseline asset and reviewed lowercase SHA256."
+    error_message = "Provide a fixed official release tag, the Linux x64 baseline asset and a reviewed lowercase SHA256."
   }
 }
 

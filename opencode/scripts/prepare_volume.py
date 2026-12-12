@@ -71,7 +71,8 @@ def child_snapshot(fd, workspace_id):
                     raise ValueError('unsafe child directory')
             elif name == 'active':
                 if not stat.S_ISLNK(item.st_mode) or not re.fullmatch(
-                        r'versions/v\d+\.\d+\.\d+-ricky\.[1-9]\d*-[0-9a-f]{20}', os.readlink(name, dir_fd=child)):
+                        r'versions/v[0-9]+\.[0-9]+\.[0-9]+(?:-ricky\.[1-9][0-9]*)?-[0-9a-f]{20}',
+                        os.readlink(name, dir_fd=child)):
                     raise ValueError('unsafe active link')
             elif (not stat.S_ISREG(item.st_mode) or item.st_nlink != 1
                   or stat.S_IMODE(item.st_mode) != 0o600):

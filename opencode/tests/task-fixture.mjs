@@ -23,8 +23,11 @@ export function mockRuntime(task) {
   const handle = { backend: "acpx-shared", cwd: task.cwd, sessionKey: task.sessionKey, acpxRecordId: "record-fixture", backendSessionId: "session-fixture" };
   const runtime = { starts: 0, closes: 0, cancels: [], handle, result, started,
     ensureSession: async () => handle, shutdown: async () => { closed = true; wake?.(); },
-    startTurn() { runtime.starts++; return { result: result.promise, promptStarted: started.promise, closeStream: async () => { runtime.closes++; } }; },
-    cancelRequest: async (request) => { runtime.cancels.push(request); return true; },
+    startTurn({ requestId }) {
+      runtime.starts++;
+      return { result: result.promise, promptStarted: started.promise, closeStream: async () => { runtime.closes++; },
+        cancel: async () => { runtime.cancels.push(requestId); await runtime.onCancel?.(); } };
+    },
     push(event) { events.push({ cursor: `cursor-${events.length}`, requestId: task.requestId, ...event }); wake?.(); },
     async *watchSession({ signal }) {
       while (!closed && !signal.aborted) {

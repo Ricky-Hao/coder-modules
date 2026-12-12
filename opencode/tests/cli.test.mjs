@@ -25,7 +25,7 @@ test("real wrapper/CLI: one control, durable launch, explicit recover, exact out
     fs.writeFileSync(copiedCli, recordFixtureSpawns(fs.readFileSync(copiedCli, "utf8"), path.join(base, "drivers.ndjson")));
     fs.mkdirSync(path.join(version, "node/bin"), { recursive: true, mode: 0o700 });
     fs.copyFileSync(process.execPath, path.join(version, "node/bin/node"));
-    fs.cpSync(path.join(scripts, "node_modules"), path.join(version, "node_modules"), { recursive: true });
+    fs.cpSync(fs.realpathSync(path.join(scripts, "node_modules")), path.join(version, "node_modules"), { recursive: true, verbatimSymlinks: true });
     for (const name of ["bin", "runtime", ...["home", "config", "data", "cache", "state", "tmp"].map((n) => `runtime/${n}`)])
       fs.mkdirSync(path.join(root, name), { mode: 0o700 });
     const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
@@ -46,6 +46,7 @@ test("real wrapper/CLI: one control, durable launch, explicit recover, exact out
       COPILOT_BASE_URL: "http://127.0.0.1:1/v1", COPILOT_API_KEY: "synthetic-copilot", CODER_AGENT_TOKEN: "synthetic-agent-identity",
       TASK_FIXTURE_LOG: path.join(base, "executions"), TASK_FIXTURE_PROCESS_LOG: path.join(base, "processes"),
       TASK_FIXTURE_EVENT_LOG: path.join(base, "events.ndjson"), TASK_FIXTURE_PROGRESS_CONTROL: progress,
+      TASK_FIXTURE_CONTROL_LOG: path.join(base, "model-controls"),
       LC_TASK_CALLBACK_URL: "private-protocol-field", UNLISTED_CALLBACK_BEARER: `tcb_${"e".repeat(43)}` };
     const cli = (args) => spawnSync(path.join(root, "bin/opencode-task"), args, { cwd: base, env, encoding: "utf8", timeout: 15000 });
     const checked = (args) => { const result = cli(args); assert.equal(result.status, 0, result.stderr); return JSON.parse(result.stdout); };
@@ -90,9 +91,11 @@ test("real wrapper/CLI: one control, durable launch, explicit recover, exact out
     const launch = (value, from) => checked(["launch", "--input-file", inputFile(value), ...(from ? ["--continue-from", from] : [])]);
     const load = (id) => JSON.parse(fs.readFileSync(path.join(root, "runtime/tasks-v3", id, "task.json"), "utf8"));
     const cancel = (id) => {
-      const response = cli(["cancel", id]);
-      if (response.status) assert.equal(JSON.parse(response.stderr).error.code, "CANCEL_UNCONFIRMED", response.stderr);
+      const response = checked(["cancel", id]);
       assert.equal(fs.existsSync(path.join(root, "runtime/tasks-v3", id, "cancel.request")), true);
+      assert.equal(response.cancel_requested, true);
+      assert.equal(response.request_id, load(id).requestId);
+      return response;
     };
     const box = (id) => { try { return JSON.parse(fs.readFileSync(path.join(root, "runtime/tasks-v3", id, "outbox.json"), "utf8")); } catch (error) { if (error.code !== "ENOENT") throw error; } };
     const controls = (id) => fixtureProcessSnapshot(base).filter((proof) => proof.role === "_run" && proof.taskId === id && proof.same_birth && !["Z", "X"].includes(proof.state));
@@ -120,8 +123,9 @@ test("real wrapper/CLI: one control, durable launch, explicit recover, exact out
       await until(() => box(first.task_id)?.state === "delivered", "explicit outbox recover");
       assert.equal(box(first.task_id).body, exact);
       const selected = JSON.parse(checked(["result", first.task_id]).output);
-      assert.equal(selected.model, "codex/gpt-6.2-sol"); assert.equal(selected.effort, "max");
+      assert.equal(selected.model, "codex/gpt-6.3-astra"); assert.equal(selected.effort, "high");
       assert.equal(selected.title.variant, "medium");
+      assert.deepEqual(fs.readFileSync(env.TASK_FIXTURE_CONTROL_LOG, "utf8").trim().split("\n"), ["model"]);
       fs.writeFileSync(path.join(configFixture.source, "AGENTS.md"), "Rules updated before duplicate launch\n");
       git(configFixture.source, "add", "."); git(configFixture.source, "commit", "-m", "update rules");
       assert.equal(launch(firstInput).request_id, first.request_id);
@@ -148,17 +152,20 @@ test("real wrapper/CLI: one control, durable launch, explicit recover, exact out
         prior = selected.task_id;
       }
 
-      const waiting = launch(input("waiting", "wait for cancellation", "c", { no_progress_timeout_seconds: 10 }));
+      const waiting = launch(input("waiting", "controlled task", "c"));
       await until(() => load(waiting.task_id).startedAt, "waiting started");
       await until(() => load(waiting.task_id).coderActivity?.reported_state === "working", "running activity");
+      const waitingSession = load(waiting.task_id).handle.backendSessionId;
       await until(() => lines(env.TASK_FIXTURE_EVENT_LOG).some((event) => event.type === "prompt_received" &&
-        event.sessionId === load(waiting.task_id).handle.backendSessionId), "original prompt received");
+        event.sessionId === waitingSession), "original prompt received");
+      fs.writeFileSync(path.join(progress, waitingSession + ".stall"), "stall");
       assert.equal(controls(waiting.task_id).length, 1);
       for (const name of ["monitor.lock", "worker.lock", "monitor.json", "worker.json"])
         assert.equal(fs.existsSync(path.join(root, "runtime/tasks-v3", waiting.task_id, name)), false);
       await killControl(waiting.task_id);
       const requestId = load(waiting.task_id).requestId;
       const executionCount = fs.readFileSync(env.TASK_FIXTURE_LOG, "utf8").trim().split("\n").length;
+      assert.equal(cancel(waiting.task_id).cancel_status, "unconfirmed");
       await pause(350); assert.equal(controls(waiting.task_id).length, 0);
       checked(["recover", waiting.task_id]);
       await until(() => controls(waiting.task_id).length === 1, "original observer recovered");
@@ -167,10 +174,17 @@ test("real wrapper/CLI: one control, durable launch, explicit recover, exact out
       await until(() => controls(waiting.task_id).length === 1, "duplicate recover exits without lock");
       assert.equal(controls(waiting.task_id).length, 1);
       assert.equal(controls(waiting.task_id)[0].pid, observer.pid);
-      cancel(waiting.task_id);
-      await until(() => load(waiting.task_id).result?.status === "cancelled", "canonical cancel");
+      assert.equal(cancel(waiting.task_id).cancel_status, "unconfirmed");
+      assert.equal(checked(["status", waiting.task_id]).result_status, null);
+      fs.writeFileSync(path.join(progress, waitingSession + ".finish"), "finish");
+      await until(() => box(waiting.task_id)?.state === "delivered", "recovered original result delivered");
+      const observed = checked(["result", waiting.task_id]);
+      assert.equal(observed.result_status, "success"); assert.equal(observed.terminal_source, "watchSession.turn_result");
+      assert.equal(observed.output, "Controlled result"); assert.equal(observed.cancel_status, "unconfirmed");
       assert.equal(load(waiting.task_id).requestId, requestId);
       assert.equal(fs.readFileSync(env.TASK_FIXTURE_LOG, "utf8").trim().split("\n").length, executionCount);
+      assert.equal(lines(env.TASK_FIXTURE_EVENT_LOG).some((event) => event.type === "cancel" && event.sessionId === waitingSession), false);
+      assert.equal(seen.filter((post) => JSON.parse(post).callback_id === callback("c").callback_id).length, 1);
 
       const late = launch(input("late", "controlled task", "d", { no_progress_timeout_seconds: 2 }));
       await until(() => load(late.task_id).startedAt, "controlled started");
@@ -205,16 +219,26 @@ test("real wrapper/CLI: one control, durable launch, explicit recover, exact out
       runInternal(active); await until(() => load(active).startedAt, "active original");
       await until(() => load(active).coderActivity?.reported_state === "working", "concurrent active activity");
       const concurrentActivity = activity.length;
-      const cancelled = internal("queued-cancel", "continuity", "h"), survivor = internal("queued-survivor", "continuity", "i");
+      const inThisSession = () => lines(env.TASK_FIXTURE_EVENT_LOG).filter((event) => event.sessionId === sessionId);
+      const activeCount = inThisSession().filter((event) => event.type === "prompt_received").length;
+      const cancelled = internal("queued-cancel", "must never prompt in queue", "h"), survivor = internal("queued-survivor", "continuity", "i");
       runInternal(cancelled); runInternal(survivor);
       await until(() => load(cancelled).dispatchedAt && load(survivor).dispatchedAt, "two requests queued");
+      assert.equal(controls(cancelled).length, 1);
       cancel(cancelled);
       await until(() => load(cancelled).result?.status === "cancelled", "queued canonical cancel");
+      assert.equal(checked(["status", cancelled]).cancel_status, "confirmed");
+      assert.equal(load(cancelled).startedAt, undefined);
+      assert.equal(inThisSession().filter((event) => event.type === "prompt_received").length, activeCount);
+      assert.equal(inThisSession().filter((event) => event.type === "cancel").length, 0);
       await until(() => load(cancelled).coderActivity?.reported_state === "working", "other tasks still working");
       assert.equal(load(active).result, undefined); assert.equal(load(survivor).result, undefined);
       assert.equal(activity.slice(concurrentActivity).includes("idle"), false);
       cancel(active);
       await until(() => load(survivor).result?.status === "success", "other queued survived");
+      assert.equal(checked(["status", active]).cancel_status, "confirmed");
+      assert.equal(inThisSession().filter((event) => event.type === "prompt_received").length, activeCount + 1);
+      assert.equal(inThisSession().filter((event) => event.type === "cancel").length, 1);
       await until(() => activity.at(-1) === "idle", "last concurrent task idle");
 
       // 两个公开 launch 竞争同一 key；整个准备/提交链只有一个提交者。
@@ -243,7 +267,8 @@ test("real wrapper/CLI: one control, durable launch, explicit recover, exact out
       checked(["recover"]); // 旧 namespace 不扫描，也不生成兼容报告。
       assert.deepEqual(fs.readFileSync(path.join(unknown, "task.json")), old);
       t.diagnostic(JSON.stringify({ launches: results.length, stable_custom_controls_per_task: 1, callbacks: receipts.size,
-        late_callback_body_unchanged: true, recover_replayed_prompts: 0, cancel_queued_isolated: true, activity_requests: activity.length }));
+        late_callback_body_unchanged: true, recover_replayed_prompts: 0, recovered_cancel_unconfirmed: true,
+        cancel_queued_isolated: true, activity_requests: activity.length }));
     } catch (error) { primaryError = error; t.diagnostic(`retained fixture: ${base}`); }
     await finishFixture(primaryError, async () => {
       await stopFixtureProcesses(base, version); webhook.closeAllConnections(); await new Promise((resolve) => webhook.close(resolve));
@@ -251,7 +276,7 @@ test("real wrapper/CLI: one control, durable launch, explicit recover, exact out
     }, (value) => t.diagnostic(JSON.stringify(value)));
   });
 
-test("CLI recovery errors stay safe; cancel intent persists before broken adapter import", { timeout: 15000 }, async (t) => {
+test("CLI recovery errors stay safe; cancel saves intent without loading the adapter", { timeout: 15000 }, async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "module-cli-errors-")); fs.chmodSync(base, 0o700);
   const root = path.join(base, "toolset"), version = path.join(root, "versions/fixture"), tasks = path.join(root, "runtime/tasks-v3");
   for (const directory of [version, tasks]) fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -278,9 +303,9 @@ os.write(3, b'{"accepted":true}\\n')
     const record = store.load(ids[1]); record.phase = "dispatched"; record.dispatchedAt = 1;
     record.handle = { backend: "acpx-shared", cwd: record.cwd, sessionKey: record.sessionKey, acpxRecordId: "fixture-record", backendSessionId: "fixture-session" }; store.write(record);
     fs.writeFileSync(path.join(version, "task-acp.mjs"), 'throw new Error("PRIVATE-SETUP provider auth policy denied");\n');
-    const cancelled = call("cancel", ids[1]), error = JSON.parse(cancelled.stderr);
-    assert.equal(cancelled.status, 1); assert.equal(error.error.code, "CANCEL_UNCONFIRMED");
-    assert.equal(error.error.stage, "cancel");
+    const cancelled = call("cancel", ids[1]);
+    assert.equal(cancelled.status, 0, cancelled.stderr);
+    assert.equal(JSON.parse(cancelled.stdout).cancel_status, "unconfirmed");
     assert.deepEqual(JSON.parse(fs.readFileSync(store.filename(ids[1], "cancel.request"))), { requested: true });
     assert.equal(cancelled.stderr.includes("PRIVATE-"), false); assert.equal(store.summary(store.load(ids[1])).result_status, null);
   } catch (error) { primaryError = error; t.diagnostic(`retained fixture: ${base}`); }

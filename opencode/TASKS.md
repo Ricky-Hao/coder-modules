@@ -1,6 +1,6 @@
 # OpenCode 极简任务层
 
-本模块固定 OpenCode、Node 和 acpx **0.21.1**。OpenCode 管模型、工具和上下文；acpx 管
+本模块固定 OpenCode、Node 和 acpx **0.24.0**。OpenCode 管模型、工具和上下文；acpx 管
 session、request、queue 和 journal。模块只准备 Git、派发一次、观察并保存结果、持久通知。
 适用于单人、可信本地文件；不防同 UID/root 的恶意修改，不提供跨记录事务快照。
 
@@ -70,8 +70,11 @@ launch 校验输入和完整模型配置，排他 mkdir 领取 key，保存 prep
 
 新 launch 权限缺省 **approve-all**。可显式 deny-all/approve-reads 和原生 policy；policy 各类
 规则最多 32 条，每条最多 256 字符，原生明确拒绝和非交互 escalation 拒绝保留。
-简单独立任务显式选择 `"variant":"medium"`；普通任务默认 Sol/max，仍可显式选择 xhigh。
-title、explore 的 Sol/medium 路由及外部配置契约见 [PROVIDERS.md](PROVIDERS.md)。
+简单独立任务显式选择 `"variant":"medium"`。普通任务默认 `codex/gpt-6.3-astra/high`，
+仅指定 `"provider":"copilot"` 时使用 `copilot/gpt-6.3-astra/high`。显式选择 6.3 Astra 时也可省略 variant。
+其他可选 variant、title/explore 路由及外部配置见 [PROVIDERS.md](PROVIDERS.md)。
+业务派发前确认原生 ACP 目录的精确模型可用且已选中，随后发送一次 prompt。任务快照内的选定模型
+settings 提供实际请求档位。
 
 ## 续接与去重
 
@@ -79,6 +82,8 @@ continue 只接受 schema_version/key/prompt/callback，以及可选权限、pro
 前轮须有可信终态与 backend session；原请求未知、只投递过通知或 control 退出都不授权续接。
 保留原 repo/worktree/branch/base/full SHA/session/model/profile，不 refetch、换 session 或切模型。
 显式相同模型选择可用；权限省略继承前轮，时限省略仍为本轮 **900 秒**。
+acpx 按原配置路径匹配启动命令。旧快照的基础档位与保存选择有差异时，模块从原快照派生私有运行配置，
+原启动参数、快照和任务记录保持原字节。原 native session 与 acpx 记录继续使用。
 
 前轮的 `successor.json` 排他发布一个后继。不同 key 并发续接时一方胜出，另一方
 CONTINUE_NOT_LATEST。后继准备中断也保留领取，不自动释放、续完或再建。
@@ -157,9 +162,12 @@ cursor 过期/轮转报告观察错误，不清 cursor 猜测或重派。result 
 worker 不监护自身。进程/Workspace 停止或磁盘不可写时无及时通知保证；无自动 recover、
 daemon、租约、接管或健康探针。已 finished 且有 outbox 的 recover 只补投，不初始化 Provider。
 
-cancel 先保存 cancel.request，再尝试原 request 的 cancel_prompt。无 worker 时意图保留。
-保留固定 socket 路径、UID、generation 和响应身份校验，不 session-wide cancel；RPC 确认不等于
-canonical cancelled，发送失败报 CANCEL_UNCONFIRMED。显式 recover 可观察原请求并处理意图。
+`cancel` 保存 `cancel.request` 后立即返回，退出码 0 表示意图已保存。派发前收到意图会跳过业务 prompt。
+派发后只有持有原 turn 的 worker 调用一次公开的 `turn.cancel()`。它在排队或模型尚无响应时也可调用，
+并继续观察原 request。worker 退出后，显式 `recover` 可以观察和投递回调，无法主动取消原 turn。
+`cancel_requested` 表示有取消意图。`cancel_status` 为 `null`、`unconfirmed` 或 `confirmed`，
+分别表示未请求、取消未确认、取消已确认。确认依据是派发前已停止，或原请求返回可信 `cancelled`。
+原请求仍可能正常完成。取消未确认时，继续用 `status` 或 `result` 查询原请求。
 
 ## Coder 活动与 autostop
 
@@ -173,7 +181,7 @@ dispatched 后立即异步上报 working，此后每次请求完成约 120 秒�
 让旧 idle 在新 working 之前完成。每个 worker 最多一个上报在途，没有积压或独立常驻进程。
 初始化/派发前失败不声明活动。幂等 launch、查询、只补投终态 outbox 均不调用上报。
 
-900 秒 no-progress、unknown 通知投递、通信错误、cancel 意图/RPC 确认均不证明执行结束，
+900 秒 no-progress、unknown 通知投递、通信错误、未确认的取消意图均不证明执行结束，
 原 worker 继续 passive 观察和续报；晚到可信终态才停止。显式 recover 在继续观察已派发原
 请求时恢复续报，不重放 prompt。worker 异常退出、Workspace 停止/重建后续报自然停止，
 没有跨崩溃保护或自动恢复；单次 working 不会永久保活。
@@ -201,8 +209,8 @@ canonical 或期限先到者只封一次 exact body，先 fsync 再 POST；没�
 
 必跑 Python、Node task/launch/read、bundle --check、diff --check 与 inactive workflow/archive
 核对；命令见 [CONTRIBUTING.md](../CONTRIBUTING.md)。变更选模型/运行入口时还跑固定 acpx 的
-runtime/CLI、正式已发布 OpenCode+合成凭据的 Responses/callback loopback、Terraform 五种
-render/首次/cache/nonroot/PVC 保留。测试不进 payload，不访问真实付费 Provider/MCP/QQ。
+runtime/CLI、使用固定 OpenCode 和合成凭据的 Responses/callback loopback，以及 Terraform
+mock/render、首次启动、缓存命中、非 root 和 PVC 保留检查。测试不进 payload，不访问真实付费 Provider/MCP/QQ。
 源码候选不代表部署；main 合并、模板版本与激活/Workspace 更新分别由负责人按授权处理。
 
 固定依赖与 loopback 入口（Node 22+，仅在源码目录装测试依赖）：
@@ -210,21 +218,25 @@ render/首次/cache/nonroot/PVC 保留。测试不进 payload，不访问真实�
 ```sh
 npm --prefix opencode/scripts ci --ignore-scripts --no-audit --no-fund
 env -i PATH=/usr/local/bin:/usr/bin:/bin node --test --test-concurrency=1 opencode/tests/runtime.test.mjs opencode/tests/cli-fixture.test.mjs opencode/tests/cli.test.mjs
-env -i PATH=/usr/local/bin:/usr/bin:/bin OPENCODE_FIXTURE_BINARY=/private/fixture/opencode OPENCODE_FIXTURE_WS=/private/fixture/node_modules/ws node --test opencode/tests/published.test.mjs
+env -i PATH=/usr/local/bin:/usr/bin:/bin OPENCODE_FIXTURE_BINARY=/private/fixture/opencode OPENCODE_FIXTURE_LEGACY_BINARY=/private/fixture/old/opencode OPENCODE_FIXTURE_LEGACY_ACPX=/private/fixture/old/node_modules OPENCODE_FIXTURE_WS=/private/fixture/node_modules/ws node --test opencode/tests/published.test.mjs
 env -i PATH=/usr/local/bin:/usr/bin:/bin OPENCODE_FIXTURE_BINARY=/private/fixture/opencode AGENT_CONFIG_FIXTURE_SOURCE=/private/fixture/center-repo AGENT_CONFIG_EVIDENCE_DIR=/private/new-evidence node --test opencode/tests/agent-config-published.test.mjs
 ```
 
-OPENCODE_FIXTURE_BINARY 指向已发布的固定 OpenCode。原生 OpenSSH 回环 fixture 另需隔离的
-paramiko 3.5.1，用 PYTHONPATH 指向即可，不进 payload。Terraform 命令见
+`OPENCODE_FIXTURE_BINARY` 指向固定官方 OpenCode。冷续接夹具另需旧二进制和独立安装的 acpx 0.21.1，
+分别由 `OPENCODE_FIXTURE_LEGACY_BINARY` 和 `OPENCODE_FIXTURE_LEGACY_ACPX` 指定。依赖安装见
+[冷续接升级场景](UPGRADE.md#升级验证与回退)。原生 OpenSSH 回环 fixture 另需隔离的
+paramiko 3.5.1，用 `PYTHONPATH` 指向即可。Terraform 命令见
 [README](README.md#validation-and-publication-boundary)。
 
 published fixture 的 WebSocket server 另需已有测试依赖 `ws`；OPENCODE_FIXTURE_WS 指向该模块目录，
 未设置时沿 Node 的普通模块解析。依赖只用于测试，不进入安装 payload。
-它保留候选 provider transport，分别核 codex、copilot 的 WebSocket 和拒绝升级后的原生 HTTP fallback，
-并检查主模型/max、同 Provider title/medium 仍走 HTTP、工具调用续接、同 session、失败与回调。两者均用合成 usage
+它分别核对 codex、copilot 的 WebSocket 和拒绝升级后的原生 HTTP fallback，
+并检查 6.3 Astra/high、同 Provider 6.2 Sol/medium 的 title 仍走 HTTP、工具调用续接、同 session、失败与回调。两者均用合成 usage
 触发 native compaction，核对 trigger 请求（WebSocket 续接或 HTTP 完整 input）、加密 checkpoint 接收、后续上下文与同 session
-下一轮。另以两个 Provider 的 Sol/Astra 主模型检查 title/explore 的 Sol/medium 实际请求、general 继承和显式子任务覆盖，
-并验证主任务 Sol/max 与显式 xhigh、独立简单任务的 Sol/medium。fixture 沿模块相同的 acpx 初次 session 选择与 model/effort 确认步骤。
+下一轮。以两个 Provider 的 6.2 Sol/Astra 和 6.3 Astra 主模型检查 title/explore 的 Sol/medium 实际请求、
+general 继承和显式子任务覆盖。覆盖 Sol/max、xhigh、medium 及 6.3 Astra 的显式 high 和缺省 high。
+fixture 使用模块的生产选择器和 ACP 派发路径，在回环 Responses 上检查首个业务请求的实际档位。
+还覆盖不可用模型拦截、请求 ID 级取消后续接、旧二进制显式非默认档位会话冷续接及回调。
 可设置 `OPENCODE_EVIDENCE_DIR` 为已存在的私有目录，
 保留各场景的合成 `requests.jsonl`、`responses.jsonl` 和隔离现场；否则自动清理。
 

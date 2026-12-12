@@ -1,6 +1,5 @@
 """Offline fixtures: real installer/wrappers; fake release, Node and npm executables."""
 import contextlib
-import hashlib
 import importlib.util
 import io
 import json
@@ -43,10 +42,7 @@ if sys.argv[1:] == ['--version']:
 else:
     print(json.dumps({'argv':sys.argv[1:],'cwd':os.getcwd(),'env':dict(os.environ)}))
 '''.replace('TAG', tag)
-    meta = {'version': tag[1:], 'target': installer.TARGET, 'repository': 'Ricky-Hao/opencode',
-            'source_tag': tag, 'source_dirty': False, 'source_commit': '1' * 40,
-            'binary_sha256': hashlib.sha256(program.encode()).hexdigest()}
-    archive(path, {'opencode': program, 'LICENSE': 'TEST FIXTURE ONLY', 'metadata.json': json.dumps(meta)})
+    archive(path, {'opencode': program})
 
 
 def node(path):
@@ -57,11 +53,11 @@ if sys.argv[1:] == ['--version']:
     print('v22.23.4')
 elif sys.argv[1].endswith('npm-cli.js'):
     assert sys.argv[2:] == ['ci','--ignore-scripts','--no-audit','--no-fund']
-    dest=Path('node_modules/acpx/dist');dest.mkdir(parents=True)
-    (dest/'cli.js').write_text('fixture only')
-    (dest.parent/'package.json').write_text('{"version":"0.21.1"}')
-elif sys.argv[-1] == '--version':
-    print('0.21.1')
+    dest=Path('node_modules/acpx');dest.mkdir(parents=True)
+    (dest/'fixture-cli.js').write_text('fixture only')
+    (dest/'package.json').write_text('{"version":"0.24.0","bin":{"acpx":"fixture-cli.js"}}')
+elif sys.argv[1].endswith('/fixture-cli.js') and sys.argv[2:] == ['--version']:
+    print('0.24.0')
 elif sys.argv[1].endswith('task-cli.mjs') and sys.argv[2:] == ['recover']:
     marker=Path(os.environ['XDG_STATE_HOME'])/'fixture-startup-recoveries'
     marker.write_text(str(int(marker.read_text())+1) if marker.exists() else '1')
@@ -83,12 +79,12 @@ class InstallerTests(unittest.TestCase):
         self.root = self.base / 'tool root with spaces'
         self.tar = self.base / 'release.tar.gz'
         self.node = self.base / 'node.tar.gz'
-        release(self.tar, 'v2.0.19-ricky.1')
+        release(self.tar, 'v2.5.1')
         node(self.node)
         self.bundle = {'files': payload(), 'config': {
             'install_root': str(self.root), 'workspace_id': 'test-workspace',
-            'release_tag': 'v2.0.19-ricky.1',
-            'release_asset': 'opencode-linux-x64-baseline-v2.0.19-ricky.1.tar.gz',
+            'release_tag': 'v2.5.1',
+            'release_asset': 'opencode-linux-x64-baseline.tar.gz',
             'release_sha256': installer.digest(self.tar), 'runtime_profile': 'none'}}
         self.downloads = 0
         self.original_run = subprocess.run
@@ -114,8 +110,7 @@ class InstallerTests(unittest.TestCase):
 
     def next_release(self):
         config = self.bundle['config']
-        config['release_tag'] = 'v2.0.19-ricky.2'
-        config['release_asset'] = 'opencode-linux-x64-baseline-v2.0.19-ricky.2.tar.gz'
+        config['release_tag'] = 'v2.5.2'
         release(self.tar, config['release_tag'])
         config['release_sha256'] = installer.digest(self.tar)
 
@@ -208,8 +203,7 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(child['PATH'], env['PATH'])
             self.assertEqual(child['VIRTUAL_ENV'], env['VIRTUAL_ENV'])
             self.assertEqual(child['TEST_PROVIDER_KEY'], sentinel)
-            self.assertEqual(child['OPENCODE_ACP_REQUIRED_MODEL'], 'fixture/chosen')
-            self.assertEqual(child['OPENCODE_ACP_REQUIRED_VARIANT'], 'test')
+            self.assertFalse(any(name.startswith('OPENCODE_ACP_') for name in child))
             self.assertEqual(child['OPENCODE_CONFIG'], str(config))
             for key in env:
                 if not key.startswith(('OPENCODE_', 'XDG_')) and key not in ('HOME', 'TMPDIR'):
@@ -226,12 +220,14 @@ class InstallerTests(unittest.TestCase):
             if path.is_file():
                 self.assertNotIn(sentinel.encode(), path.read_bytes(), str(path))
 
-    def test_acp_without_explicit_model_fails_before_execution(self):
+    def test_direct_acp_uses_native_configuration(self):
         self.install()
         result = self.original_run([str(self.root / 'bin/opencode'), 'acp'], env={'PATH': '/usr/bin:/bin'},
                                    capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actual = json.loads(result.stdout)
+        self.assertEqual(actual['argv'], ['acp'])
+        self.assertNotIn('OPENCODE_CONFIG', actual['env'])
 
     def test_wrapper_path_is_not_shell_expanded(self):
         self.root = self.base / "private space ' $HOME $(false)"
@@ -240,7 +236,7 @@ class InstallerTests(unittest.TestCase):
         result = self.original_run([str(self.root / 'bin/opencode'), '--version'],
                                    env={'PATH': '/usr/bin:/bin'}, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), 'opencode v2.0.19-ricky.1')
+        self.assertEqual(result.stdout.strip(), 'opencode v2.5.1')
 
     def test_string_model_variant_and_explicit_permission_opt_in(self):
         self.install()
@@ -252,8 +248,8 @@ class InstallerTests(unittest.TestCase):
                                    capture_output=True, text=True, check=True)
         actual = json.loads(result.stdout)
         self.assertEqual(actual['argv'], args)
-        self.assertEqual(actual['env']['OPENCODE_ACP_REQUIRED_MODEL'], 'fixture/chosen')
-        self.assertEqual(actual['env']['OPENCODE_ACP_REQUIRED_VARIANT'], 'test')
+        self.assertEqual(actual['env']['OPENCODE_CONFIG'], str(config))
+        self.assertEqual(json.loads(config.read_text())['model'], 'fixture/chosen#test')
 
     def test_unsupported_platform_status(self):
         with patch.object(installer.platform, 'machine', return_value='aarch64'):
@@ -330,6 +326,26 @@ class InstallerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     installer.extract(path, dest)
                 self.assertFalse((self.base / 'outside').exists())
+
+    def test_release_requires_single_executable_and_exact_version(self):
+        for members in ([], [('other', 0o755)], [('./opencode', 0o755)], [('opencode', 0o644)],
+                        [('opencode', 0o755), ('metadata.json', 0o644)], [('opencode', 0o755)] * 2,
+                        [('opencode', 0o755), ('LICENSE', 0o644)]):
+            with self.subTest(members=members):
+                with tarfile.open(self.tar, 'w:gz') as tar:
+                    for name, mode in members:
+                        member = tarfile.TarInfo(name)
+                        member.mode = mode
+                        tar.addfile(member)
+                self.bundle['config']['release_sha256'] = installer.digest(self.tar)
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    self.install()
+                self.assertFalse((self.root / 'active').exists())
+        release(self.tar, 'v2.5.2')
+        self.bundle['config']['release_sha256'] = installer.digest(self.tar)
+        with self.assertRaisesRegex(ValueError, 'version'):
+            self.install()
+        self.assertFalse((self.root / 'active').exists())
 
 
 if __name__ == '__main__':

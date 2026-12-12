@@ -3,9 +3,9 @@ data "coder_workspace" "me" {}
 locals {
   install_root = var.install_root
   release = var.release == null ? {
-    tag    = "v2.2.0-ricky.1"
-    asset  = "opencode-linux-x64-baseline-v2.2.0-ricky.1.tar.gz"
-    sha256 = "09ed8c564754413a7296c12ce147c4b60d98456dc3815db71b399e093ad7ddcd"
+    tag    = "v2.5.1"
+    asset  = "opencode-linux-x64-baseline.tar.gz"
+    sha256 = "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
   } : var.release
   bundle_config = {
     install_root    = local.install_root

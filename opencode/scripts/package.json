@@ -2,6 +2,6 @@
   "name": "coder-opencode-tools",
   "private": true,
   "dependencies": {
-    "acpx": "0.21.1"
+    "acpx": "0.24.0"
   }
 }

@@ -19,13 +19,14 @@ const inheritedEnvironment = () => Object.entries({
   FIRECRAWL_MCP_URL: 'ignored invalid endpoint while disabled', LC_ALL: 'C.UTF-8',
 }).every(([name, value]) => process.env[name] === value) &&
   !Object.hasOwn(config.mcp?.servers ?? {}, 'firecrawl');
-let model = process.env.TASK_FIXTURE_REFUSE_MODEL ? 'fixture/refused' : process.env.OPENCODE_ACP_REQUIRED_MODEL ?? 'fixture/test';
-let effort = process.env.OPENCODE_ACP_REQUIRED_VARIANT ?? 'default';
+const configured = config.model;
+let model = process.env.TASK_FIXTURE_REFUSE_MODEL ? 'fixture/refused' :
+  (configured ? `${configured.providerID}/${configured.model}` : 'fixture/test');
 const configOptions = () => [
   { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: model,
     options: Object.entries(config.providers ?? { fixture: { models: { test: {} } } }).flatMap(([provider, info]) =>
       Object.keys(info.models).map((id) => ({ value: `${provider}/${id}`, name: `${provider}/${id}` }))) },
-  { id: 'effort', name: 'Effort', category: 'thought_level', type: 'select', currentValue: effort,
+  { id: 'effort', name: 'Effort', category: 'thought_level', type: 'select', currentValue: 'default',
     options: ['low', 'medium', 'high', 'xhigh', 'max', 'default'].map((value) => ({ value, name: value })) },
 ];
 const pending = new Map();
@@ -85,7 +86,6 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       send({ id: request.id, error: { code: -32602, message: 'synthetic model refusal' } }); return;
     }
     if (request.params.configId === 'model') model = request.params.value;
-    else effort = request.params.value;
     reply({ configOptions: configOptions() });
   }
   else if (request.method === "session/prompt") {
@@ -189,9 +189,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
           );
         },
       );
-    } else if (text === 'model selection') finish(JSON.stringify({ model, effort, title: config.agents?.title?.model,
-      env: ['CODEX_API_KEY', 'COPILOT_API_KEY'].filter((name) => Boolean(process.env[name])),
-      inheritedEnvironment: inheritedEnvironment() }));
+    } else if (text === 'model selection') {
+      const [provider, modelId] = model.split('/');
+      finish(JSON.stringify({ model, effort: config.providers?.[provider]?.models?.[modelId]?.settings?.reasoningEffort,
+        title: config.agents?.title?.model, env: ['CODEX_API_KEY', 'COPILOT_API_KEY'].filter((name) => Boolean(process.env[name])),
+        inheritedEnvironment: inheritedEnvironment() }));
+    }
     else if (text === "continuity") finish(`Session turn ${turns}`);
     else if (text === "wait for cancellation")
       active = { request, timer: setTimeout(() => finish(), 30000) };

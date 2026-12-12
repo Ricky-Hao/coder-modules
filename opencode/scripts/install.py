@@ -20,8 +20,11 @@ import time
 NODE_VERSION = '22.23.4'
 NODE_SHA256 = '1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce'
 NODE_URL = 'https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.xz'
-ACPX_VERSION = '0.21.1'
+ACPX_VERSION = '0.24.0'
 TARGET = 'opencode-linux-x64-baseline'
+RELEASE_TAG = r'v[0-9]+\.[0-9]+\.[0-9]+'
+LEGACY_SUFFIX = r'-ricky\.[1-9][0-9]*'
+ACTIVE_TARGET = rf'versions/({RELEASE_TAG}(?:{LEGACY_SUFFIX})?)-[0-9a-f]{{20}}'
 PAYLOAD_FILES = {'install.py', 'runtime.py', 'agent_config.py', 'git_ssh.py', 'diagnostics.py', 'safety.py', 'profiles.py', 'shell_path.py', 'task.mjs', 'task-worker.mjs', 'task-launch.mjs', 'task-cli.mjs', 'task-acp.mjs', 'task_activity.py',
                  'profile-env.json', 'package.json', 'package-lock.json'}
 
@@ -35,13 +38,14 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def validate(config):
+def validate(config, *, legacy=False):
     if config.get('runtime_profile', 'env') not in ('none', 'env'):
         raise ValueError('unknown runtime profile')
-    if not re.fullmatch(r'v\d+\.\d+\.\d+-ricky\.[1-9]\d*', config['release_tag']):
-        raise ValueError('expected a fixed own release tag')
-    if config['release_asset'] != TARGET + '-' + config['release_tag'] + '.tar.gz':
-        raise ValueError('asset must match the baseline target and tag')
+    tag = config['release_tag']
+    if not re.fullmatch(RELEASE_TAG + (LEGACY_SUFFIX if legacy else ''), tag):
+        raise ValueError('expected a fixed release tag')
+    if config['release_asset'] != TARGET + ('-' + tag if legacy else '') + '.tar.gz':
+        raise ValueError('expected the Linux x64 baseline asset')
     if not re.fullmatch(r'[0-9a-f]{64}', config['release_sha256']):
         raise ValueError('expected a reviewed SHA256')
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', config['workspace_id']):
@@ -77,6 +81,8 @@ def extract(archive, destination, node=False):
             if path.is_absolute() or '..' in path.parts or not path.parts or member.name in seen:
                 raise ValueError('unsafe archive path')
             seen.add(member.name)
+            if not node and (member.name != 'opencode' or not member.isfile() or not member.mode & 0o100):
+                raise ValueError('expected only the executable opencode in the release archive')
             if node:
                 if path.parts[0] != 'node-v' + NODE_VERSION + '-linux-x64':
                     raise ValueError('unexpected Node archive root')
@@ -97,6 +103,8 @@ def extract(archive, destination, node=False):
             with dest.open('xb') as out, source.extractfile(member) as stream:
                 shutil.copyfileobj(stream, out)
             dest.chmod(0o700 if member.mode & 0o111 else 0o600)
+        if not node and not seen:
+            raise ValueError('expected the executable opencode in the release archive')
 
 
 def clean_env(home, node=None):
@@ -115,14 +123,19 @@ def download(url, dest, expected, env):
         raise ValueError('download checksum mismatch')
 
 
-def check_versions(version, tag):
+def check_versions(version, tag, safety):
+    package = json.loads((version / safety['ACPX_PACKAGE']).read_text())
+    if package['version'] != ACPX_VERSION:
+        raise ValueError('installed acpx package version mismatch')
+    cli = version / safety['acpx_entry'](package)
+    safety['regular'](cli)
     home = version / 'check-home'
     home.mkdir(mode=0o700)
     try:
         env = clean_env(home, version / 'node')
         commands = [([version / 'opencode', '--version'], 'opencode ' + tag),
                     ([version / 'node/bin/node', '--version'], 'v' + NODE_VERSION),
-                    ([version / 'node/bin/node', version / 'node_modules/acpx/dist/cli.js', '--version'], ACPX_VERSION)]
+                    ([version / 'node/bin/node', cli, '--version'], ACPX_VERSION)]
         for args, expected in commands:
             result = subprocess.run([str(a) for a in args], env=env, cwd=home, check=True,
                                     capture_output=True, text=True, timeout=30)
@@ -230,7 +243,7 @@ def install(bundle):
                         raise ValueError('existing command belongs to another installation')
             active = root / 'active'
             if os.path.lexists(active):
-                if not active.is_symlink() or not re.fullmatch(r'versions/v\d+\.\d+\.\d+-ricky\.[1-9]\d*-[0-9a-f]{20}', os.readlink(active)):
+                if not active.is_symlink() or not re.fullmatch(ACTIVE_TARGET, os.readlink(active)):
                     raise ValueError('foreign active path')
                 safety['directory'](active.resolve())
                 previous = os.readlink(active)
@@ -241,30 +254,17 @@ def install(bundle):
                 manifest = json.loads((version / 'installed.json').read_text())
                 if manifest['identity'] != identity or manifest['files'] != inventory(version):
                     raise ValueError('cached installation verification failed')
-                check_versions(version, config['release_tag'])
+                check_versions(version, config['release_tag'], safety)
             else:
                 stage = Path(tempfile.mkdtemp(prefix='.staging-', dir=root / 'versions'))
                 home = safety['directory'](stage / 'install-home', create=True)
                 env = clean_env(home)
                 release = stage / 'release.tar.gz'
-                download('https://github.com/Ricky-Hao/opencode/releases/download/' + config['release_tag'] + '/' + config['release_asset'],
-                         release, config['release_sha256'], env)
-                release_dir = safety['directory'](stage / 'release', create=True)
-                extract(release, release_dir)
-                if {p.name for p in release_dir.iterdir()} != {'opencode', 'LICENSE', 'metadata.json'}:
-                    raise ValueError('unexpected release contents')
-                for name in ('opencode', 'LICENSE', 'metadata.json'):
-                    safety['regular'](release_dir / name)
-                    shutil.move(release_dir / name, stage / name)
-                metadata = json.loads((stage / 'metadata.json').read_text())
-                if (metadata.get('version') != config['release_tag'][1:] or metadata.get('target') != TARGET
-                        or metadata.get('repository') != 'Ricky-Hao/opencode'
-                        or metadata.get('source_tag') != config['release_tag'] or metadata.get('source_dirty') is not False
-                        or not re.fullmatch(r'[0-9a-f]{40}', metadata.get('source_commit', ''))
-                        or metadata.get('binary_sha256') != digest(stage / 'opencode')):
-                    raise ValueError('release provenance mismatch')
+                download('https://github.com/anomalyco/opencode/releases/download/' + config['release_tag'] + '/' + config['release_asset'],
+                          release, config['release_sha256'], env)
+                extract(release, stage)
+                safety['regular'](stage / 'opencode')
                 release.unlink()
-                release_dir.rmdir()
                 node_archive = stage / 'node.tar.xz'
                 download(NODE_URL, node_archive, NODE_SHA256, env)
                 node = safety['directory'](stage / 'node', create=True)
@@ -278,7 +278,7 @@ def install(bundle):
                                cwd=stage, env=clean_env(home, node), check=True, timeout=600,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 shutil.rmtree(home)
-                check_versions(stage, config['release_tag'])
+                check_versions(stage, config['release_tag'], safety)
                 safety['write_json'](stage / 'installed.json', {'identity': identity, 'files': inventory(stage)})
                 stage.rename(version)
                 stage = None

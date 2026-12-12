@@ -140,6 +140,7 @@ export class TaskStore {
   outbox(task) { return readJson(this.filename(task.id, "outbox.json"), 262144, true); }
   summary(task, { output = false, reused = false, uncertain = false } = {}) {
     const box = this.outbox(task), result = task.result;
+    const cancelRequested = fs.existsSync(this.filename(task.id, "cancel.request"));
     const policy = task.permissions?.policy ?? {}, visible = (rules = []) => rules.filter((rule) => ["*", "read", "search", "edit", "write", "execute"].includes(rule));
     const rules = [policy.autoApprove ?? [], policy.autoDeny ?? [], policy.escalate ?? []];
     const command = "'" + path.resolve(this.root, "../../bin/opencode-task").replaceAll("'", "'\"'\"'") + "'";
@@ -159,7 +160,8 @@ export class TaskStore {
       result_status: result?.status ?? null, terminal_source: result?.source ?? null,
       execution_error: task.error ?? null, observation_error: task.observationError ?? null,
       coder_activity: task.coderActivity ?? null,
-      cancel_requested: fs.existsSync(this.filename(task.id, "cancel.request")),
+      cancel_requested: cancelRequested,
+      cancel_status: cancelRequested ? result?.status === "cancelled" ? "confirmed" : "unconfirmed" : null,
       callback_state: box?.state ?? null, callback_kind: box?.kind ?? null, delivery_error: box?.error ?? null, receipt: box?.receipt ?? null,
       query: { status: `${command} status ${task.id}`, result: `${command} result ${task.id}`, task_directory: path.dirname(this.filename(task.id)) },
       ...(output ? { output: safeText(task.output?.text ?? (result?.outputComplete ? "" : undefined)), output_truncated: task.output?.truncated ?? false,
