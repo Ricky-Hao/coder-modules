@@ -25,6 +25,16 @@ def regular(path, *, single_link=True):
         raise ValueError('unsafe managed file')
 
 
+ACPX_PACKAGE = 'node_modules/acpx/package.json'
+
+
+def acpx_entry(package):
+    entry = Path(package['bin']['acpx'])
+    if entry.is_absolute() or not entry.parts or '..' in entry.parts:
+        raise ValueError('invalid acpx CLI entry')
+    return Path(ACPX_PACKAGE).parent / entry
+
+
 def ancestors(path):
     # Every ancestor must prevent replacement by untrusted writers. Sticky shared
     # directories protect our root/current-UID children (e.g. /tmp).

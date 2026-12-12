@@ -8,26 +8,105 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { createSharedAcpRuntime, createAgentRegistry } from "../scripts/node_modules/acpx/dist/runtime.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { setTimeout as pause } from "node:timers/promises";
+import { createTaskRuntime } from "../scripts/task-acp.mjs";
 import { TaskStore } from "../scripts/task.mjs";
 import { TaskWorker } from "../scripts/task-worker.mjs";
+import { processBirth } from "./cli-fixture.mjs";
 import { readyTask } from "./task-fixture.mjs";
+
+const scripts = fileURLToPath(new URL("../scripts/", import.meta.url));
+const quote = (value) => `'${value.replaceAll("'", "'\"'\"'")}'`;
+const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+const until = async (predicate, description) => {
+  const end = Date.now() + 10000;
+  while (Date.now() < end) {
+    if (await predicate()) return;
+    await pause(50);
+  }
+  assert.fail(`Timed out waiting for ${description}`);
+};
+
+function moduleFixture(base, endpoint, legacy) {
+  const root = path.join(base, "toolset"), version = path.join(root, "versions/official"), cwd = path.join(base, "project");
+  for (const dir of [version, cwd, path.join(root, "bin"), ...["home", "config", "data", "cache", "state", "tmp", "tasks-v3"]
+    .map((name) => path.join(root, "runtime", name))]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (const name of ["runtime.py", "profiles.py", "profile-env.json", "agent_config.py", "safety.py", "git_ssh.py", "task-cli.mjs", "task.mjs"])
+    fs.copyFileSync(path.join(scripts, name), path.join(version, name));
+  const settings = { install_root: root, workspace_id: "published-fixture", runtime_profile: "env" };
+  write(path.join(version, "settings.json"), settings);
+  const activate = (name) => {
+    fs.symlinkSync(`versions/${name}`, path.join(root, ".next"));
+    fs.renameSync(path.join(root, ".next"), path.join(root, "active"));
+  };
+  activate("official");
+  fs.writeFileSync(path.join(root, "bin/opencode"), `#!/bin/bash\nexec python3 -B ${quote(path.join(root, "active/runtime.py"))} opencode "$@"\n`, { mode: 0o700 });
+  const launches = path.join(base, "launches.log"), legacyParent = path.join(base, "legacy-parent.stat");
+  const binary = (dir, executable, name) => fs.writeFileSync(path.join(dir, "opencode"),
+    `#!/bin/bash\necho ${name} >> ${quote(launches)}\n${name === "legacy" ? `cat /proc/$PPID/stat > ${quote(legacyParent)}\n` : ""}exec ${quote(executable)} "$@"\n`, { mode: 0o700 });
+  binary(version, process.env.OPENCODE_FIXTURE_BINARY, "official");
+  let legacyAdapter;
+  if (legacy) {
+    const retired = path.join(root, "versions/legacy");
+    fs.cpSync(version, retired, { recursive: true });
+    for (const name of ["runtime.py", "profiles.py", "profile-env.json", "task-acp.mjs", "task.mjs"]) {
+      const original = spawnSync("git", ["-C", scripts, "show", `61d6272543dd6a6c5849d73d83eada7e752f3553:opencode/scripts/${name}`], {
+        env: { PATH: "/usr/bin:/bin", HOME: base, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+      });
+      assert.equal(original.status, 0, original.stderr.toString());
+      fs.writeFileSync(path.join(retired, name), original.stdout, { mode: 0o600 });
+    }
+    assert.ok(process.env.OPENCODE_FIXTURE_LEGACY_ACPX, "provide legacy node_modules installed from the baseline npm lock");
+    const dependencies = fs.realpathSync(process.env.OPENCODE_FIXTURE_LEGACY_ACPX);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dependencies, "acpx/package.json"), "utf8")).version, "0.21.1");
+    fs.symlinkSync(dependencies, path.join(retired, "node_modules"));
+    legacyAdapter = pathToFileURL(path.join(retired, "task-acp.mjs"));
+    binary(retired, process.env.OPENCODE_FIXTURE_LEGACY_BINARY, "legacy");
+    activate("legacy");
+  }
+  const seed = spawnSync("python3", ["-B", fileURLToPath(new URL("./agent_config_fixture.py", import.meta.url)), root, version, settings.workspace_id], {
+    encoding: "utf8", env: { PATH: "/usr/bin:/bin", TMPDIR: path.join(root, "runtime/tmp") }, timeout: 10000 });
+  assert.equal(seed.status, 0, seed.stderr);
+  const env = { PATH: `${JSON.parse(seed.stdout).path}:${path.dirname(process.execPath)}`, HOME: path.join(root, "runtime/home"),
+    TMPDIR: path.join(root, "runtime/tmp"), OPENCODE_DISABLE_MODELS_FETCH: "true", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+    CODEX_BASE_URL: endpoint + "/codex/v1", CODEX_API_KEY: "synthetic-codex",
+    COPILOT_BASE_URL: endpoint + "/copilot/v1", COPILOT_API_KEY: "synthetic-copilot" };
+  const select = (request, extraEnv = {}) => {
+    const selected = spawnSync("python3", ["-B", "-c", `import json,sys,runtime
+print(json.dumps(runtime.launch_selection(json.load(open('settings.json')),json.load(sys.stdin))))`], {
+      cwd: path.join(root, "active"), input: JSON.stringify(request), encoding: "utf8", env: { ...env, ...extraEnv }, timeout: 10000 });
+    assert.equal(selected.status, 0, selected.stderr);
+    return JSON.parse(selected.stdout);
+  };
+  return { root, cwd, env, select, activate, legacyAdapter, launches, legacyParent, store: new TaskStore(path.join(root, "runtime/tasks-v3")) };
+}
 
 const scenarios = [
   ...["codex", "copilot"].flatMap((provider) => [false, true].map((rejectUpgrade) =>
-    ({ provider, rejectUpgrade, model: "gpt-6.2-sol", variant: "max", routing: false }))),
+    ({ provider, rejectUpgrade, model: "gpt-6.3-astra", variant: "high", routing: false }))),
   ...["codex", "copilot"].flatMap((provider) => ["gpt-6.2-sol", "gpt-6.2-astra"].map((model) =>
     ({ provider, rejectUpgrade: false, model, variant: "xhigh", routing: true }))),
   { provider: "codex", rejectUpgrade: false, model: "gpt-6.2-sol", variant: "medium", routing: true },
   { provider: "codex", rejectUpgrade: false, model: "gpt-6.2-sol", variant: "max", routing: true },
+  { provider: "codex", rejectUpgrade: false, model: "gpt-6.3-astra", variant: "high", routing: true },
+  { provider: "copilot", rejectUpgrade: false, model: "gpt-6.3-astra", variant: "high", routing: true, omitVariant: true },
+  ...["codex", "copilot"].flatMap((provider) => [
+    { provider, model: "gpt-6.3-astra", variant: "medium", single: true },
+    { provider, model: "gpt-6.2-sol", variant: "max", single: true, omitVariant: true },
+    { provider, model: "gpt-6.2-astra", variant: "medium", single: true, omitVariant: true },
+  ]),
+  { provider: "codex", model: "gpt-6.3-astra", variant: "high", single: true, unavailable: true },
+  { provider: "copilot", model: "gpt-6.2-sol", variant: "xhigh", single: true, legacy: true },
+  { provider: "codex", model: "gpt-6.3-astra", variant: "high", single: true, cancel: true },
 ];
-for (const { provider, rejectUpgrade, model, variant, routing } of scenarios) test(`published OpenCode ${provider}/${model}/${variant}${rejectUpgrade ? " fallback" : ""}: ${routing ? "native agent routing" : "transport, native compaction, failure and same session"}`,
-  { skip: !process.env.OPENCODE_FIXTURE_BINARY, timeout: 150000 }, async () => {
+for (const { provider, rejectUpgrade, model, variant, routing, omitVariant, single, unavailable, legacy, cancel } of scenarios) test(`published OpenCode ${provider}/${model}/${variant}${rejectUpgrade ? " fallback" : ""}: ${legacy ? "cold legacy session upgrade" : cancel ? "pre-dispatch and silent WebSocket request cancel" : unavailable ? "unavailable model" : single ? "first business request" : routing ? "native agent routing" : "transport, native compaction, failure and same session"}`,
+  { skip: !process.env.OPENCODE_FIXTURE_BINARY || (legacy && !process.env.OPENCODE_FIXTURE_LEGACY_BINARY), timeout: 150000 }, async () => {
     const base = fs.mkdtempSync(path.join(process.env.OPENCODE_EVIDENCE_DIR || os.tmpdir(), `published-${provider}-`));
     fs.chmodSync(base, 0o700);
     const prior = { ...process.env };
-    let failing = !routing;
+    const priorDirectory = process.cwd();
+    let failing = !routing && !single;
     let routeStep = 0;
     const overrideProvider = provider === "codex" ? "copilot" : "codex";
     const calls = [];
@@ -35,7 +114,7 @@ for (const { provider, rejectUpgrade, model, variant, routing } of scenarios) te
     const notifications = [];
     const journalEvents = [];
     let toolSent = false;
-    let toolResponse;
+    let toolResponse, silentRequest;
     const reference = path.join(base, "reference.txt");
     const checkpoint = "synthetic-encrypted-checkpoint";
     fs.writeFileSync(reference, "Synthetic WebSocket tool continuation\n", { mode: 0o600 });
@@ -54,11 +133,18 @@ for (const { provider, rejectUpgrade, model, variant, routing } of scenarios) te
       calls.push({ role, provider: requestPath.split("/")[1], model: body.model, effort: body.reasoning?.effort, transport, type: body.type, previous: body.previous_response_id,
         compact, checkpoint: body.input?.some((item) => item.type === "compaction" && item.encrypted_content === checkpoint),
         oldToolCall: body.input?.some((item) => item.type === "function_call" && item.call_id === "call_read"),
-        toolOutput: body.input?.some((item) => item.type === "function_call_output" && item.output.includes("Synthetic WebSocket tool continuation")) });
+        toolOutput: body.input?.some((item) => item.type === "function_call_output" && item.output.includes("Synthetic WebSocket tool continuation")),
+        ...(legacy && { priorPrompt: userText.includes("legacy-first"), followup: userText.includes("legacy-followup") }) });
       if (transport === "websocket") {
         assert.equal(body.type, "response.create"); assert.equal(body.stream, undefined);
       }
       const id = `resp_${randomUUID()}`;
+      if (cancel && role === "main" && calls.filter((call) => call.role === "main").length === 1) {
+        assert.ok(userText.includes("cancel-in-flight"));
+        assert.equal(transport, "websocket");
+        silentRequest = performance.now();
+        return;
+      }
       if (compact) {
         assert.equal(body.input.at(-1).type, "compaction_trigger");
         assert.ok(calls.at(-1).toolOutput);
@@ -83,7 +169,7 @@ for (const { provider, rejectUpgrade, model, variant, routing } of scenarios) te
         return;
       }
       const child = routing && role === "main" && routeStep < 3 ? ["explore", "general", "override"][routeStep++] : undefined;
-      const tool = !!child || (!routing && !toolSent && role !== "title");
+      const tool = !!child || (!routing && !single && !toolSent && role !== "title");
       if (tool) { toolSent = true; toolResponse = id; }
       const item = tool ? { id: `fc_${child || "fixture"}`, type: "function_call", call_id: child ? `call_${child}` : "call_read", name: child ? "subagent" : "read",
         arguments: JSON.stringify(child ? { agent: child === "general" ? "general" : "explore", description: "Synthetic routing check",
@@ -114,7 +200,7 @@ for (const { provider, rejectUpgrade, model, variant, routing } of scenarios) te
       request.on("data", (chunk) => { input += chunk; });
       request.on("end", () => {
         if (request.url === "/api/agents/task-callbacks") {
-          notifications.push(input);
+          notifications.push(JSON.parse(input));
           response.writeHead(202, { "Content-Type": "application/json" });
           response.end(JSON.stringify({ version: 1, receipt_id: "published-fixture", accepted_at: new Date().toISOString() }));
           return;
@@ -138,59 +224,151 @@ for (const { provider, rejectUpgrade, model, variant, routing } of scenarios) te
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     const endpoint = `http://127.0.0.1:${server.address().port}`;
-    fs.mkdirSync(path.join(base, "runtime"), { mode: 0o700 });
-    const selected = spawnSync("python3", ["-B", "-c", `import json,sys,runtime
-print(json.dumps(runtime.launch_selection({'install_root':sys.argv[1],'workspace_id':'fixture','runtime_profile':'env'},json.loads(sys.argv[2]))))`,
-      base, JSON.stringify(routing ? { provider, model, variant } : provider === "copilot" ? { provider } : {})], {
-        cwd: fileURLToPath(new URL("../scripts", import.meta.url)), encoding: "utf8",
-      env: { PATH: process.env.PATH, CODEX_BASE_URL: endpoint + "/codex/v1", CODEX_API_KEY: "synthetic-codex",
-        COPILOT_BASE_URL: endpoint + "/copilot/v1", COPILOT_API_KEY: "synthetic-copilot" } });
-    assert.equal(selected.status, 0, selected.stderr);
-    const selection = JSON.parse(selected.stdout);
-    assert.deepEqual(selection.model, { id: `${provider}/${model}`, variant });
-    const config = JSON.parse(fs.readFileSync(selection.modelConfig, "utf8"));
-    config.mcp = { servers: {} };
-    for (const [id, definition] of Object.entries(config.providers)) definition.settings = { ...definition.settings,
-      baseURL: endpoint + `/${id}/v1`, apiKey: `synthetic-${id}` };
-    const configFile = path.join(base, "config.json");
-    fs.writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
-    Object.assign(process.env, { HOME: base, TMPDIR: base, XDG_DATA_HOME: path.join(base, "data"),
-      XDG_CONFIG_HOME: path.join(base, "config"), XDG_CACHE_HOME: path.join(base, "cache"), XDG_STATE_HOME: path.join(base, "state"),
-      OPENCODE_CONFIG: configFile, OPENCODE_DISABLE_AUTOUPDATE: "true", OPENCODE_DISABLE_MODELS_FETCH: "true",
-      OPENCODE_ACP_REQUIRED_MODEL: `${provider}/${model}`, OPENCODE_ACP_REQUIRED_VARIANT: variant });
-    const runtime = createSharedAcpRuntime({ cwd: base, permissionMode: "approve-all", nonInteractivePermissions: "deny", authPolicy: "skip",
-      ttlMs: 1000, agentRegistry: createAgentRegistry({ overrides: { opencode: [process.env.OPENCODE_FIXTURE_BINARY, "acp"] } }) });
-    // Match the module adapter: readiness loads the catalog; acpx explicitly selects the new session's model.
-    const ensure = runtime.ensureSession.bind(runtime);
-    runtime.ensureSession = async (input) => {
-      const existing = await runtime.findSession(input);
-      if (existing) return existing;
-      const handle = await ensure({ ...input, sessionOptions: { model: selection.model.id } });
-      const status = await runtime.getStatus({ handle });
-      assert.equal(status.models?.currentModelId, selection.model.id);
-      assert.ok(status.details?.configOptions?.some((option) => option.id === "effort" && option.currentValue === variant));
-      return handle;
-    };
-    const watchSession = runtime.watchSession.bind(runtime);
-    runtime.watchSession = async function* (options) {
-      for await (const event of watchSession(options)) {
-        journalEvents.push({ at: Date.now(), requestId: event.requestId, type: event.type,
-          update: event.message?.params?.update?.sessionUpdate });
-        yield event;
-      }
-    };
-    const taskRoot = path.join(base, "tasks");
-    fs.mkdirSync(taskRoot, { mode: 0o700 });
-    const store = new TaskStore(taskRoot);
-    let handle;
-    const shutdown = runtime.shutdown.bind(runtime);
+    let cleanup;
     try {
-      const submit = (key, letter) => readyTask(store, { key, prompt: "Synthetic fixture: answer one short sentence.",
+      const { root, cwd, env, select, activate, legacyAdapter, launches, legacyParent, store } = moduleFixture(base, endpoint, legacy);
+      const request = routing || single ? { provider, model, variant: omitVariant ? undefined : variant } : provider === "copilot" ? { provider } : {};
+      let selection = select(request);
+      if (unavailable) {
+        const config = JSON.parse(fs.readFileSync(selection.modelConfig, "utf8"));
+        config.providers[provider].models[model].disabled = true;
+        const external = path.join(base, "unavailable.json");
+        write(external, config);
+        selection = select(request, { OPENCODE_MODULE_CONFIG: external });
+      }
+      assert.deepEqual(selection.model, { id: `${provider}/${model}`, variant });
+      for (const key of Object.keys(process.env)) delete process.env[key];
+      Object.assign(process.env, env, { OPENCODE_EVIDENCE_DIR: prior.OPENCODE_EVIDENCE_DIR ?? "" });
+      process.chdir(cwd);
+      const submit = (key, letter, previous) => readyTask(store, { key, prompt: `Synthetic fixture ${key}: answer one short sentence.`,
         callback: { callback_id: `tcb_${letter.repeat(43)}`, callback_url: endpoint + "/api/agents/task-callbacks" } },
-        { cwd: base, sessionKey: "original", noProgressMs: 30000, model: selection.model, modelConfig: configFile });
+        { cwd, sessionKey: "original", noProgressMs: 30000, ...selection,
+          ...(previous && { continueFrom: previous.id, handle: previous.handle }) });
+      const worker = async (task, create = createTaskRuntime) => {
+        const runtime = create(root, task);
+        const watch = runtime.watchSession.bind(runtime);
+        runtime.watchSession = async function* (options) {
+          for await (const event of watch(options)) {
+            journalEvents.push({ requestId: event.requestId, type: event.type, update: event.message?.params?.update?.sessionUpdate });
+            yield event;
+          }
+        };
+        await new TaskWorker(store, { runtime, pollMs: 100 }).run(task);
+        if (task.handle) cleanup = async () => {
+          const client = create(root, task);
+          try { await client.close({ handle: task.handle, reason: "published fixture cleanup" }); }
+          finally { await client.shutdown(); }
+        };
+      };
+      if (legacy) {
+        const first = submit("legacy-first", "a");
+        const snapshot = fs.readFileSync(selection.modelConfig);
+        assert.equal(JSON.parse(snapshot).providers[provider].models[model].settings.reasoningEffort, "max");
+        await worker(first, (await import(legacyAdapter.href)).createTaskRuntime);
+        assert.equal(store.summary(first).result_status, "success", JSON.stringify({ calls, journalEvents }));
+        assert.deepEqual(calls.filter((call) => call.role === "main").map((call) => call.effort), [variant]);
+        const record = fs.readFileSync(store.filename(first.id));
+        // The legacy ACP launcher records its own parent so the fixture can force a cold restart.
+        const parent = fs.readFileSync(legacyParent, "utf8"), pid = Number(parent.split(" ", 1)[0]);
+        const ticks = parent.split(") ").at(-1).trim().split(/\s+/)[19];
+        assert.ok(Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid);
+        assert.equal(fs.realpathSync(`/proc/${pid}/exe`), fs.realpathSync(process.execPath));
+        assert.equal(fs.realpathSync(`/proc/${pid}/cwd`), cwd);
+        assert.equal(processBirth(pid)?.ticks, ticks);
+        process.kill(pid, "SIGTERM");
+        await until(() => {
+          const current = processBirth(pid);
+          return current?.ticks !== ticks || current.state === "Z";
+        }, "old isolated owner to stop");
+        cleanup = undefined;
+        const oldLaunches = fs.readFileSync(launches, "utf8").trim().split("\n");
+        assert.ok(oldLaunches.length && oldLaunches.every((name) => name === "legacy"));
+        const database = path.join(root, "runtime/data/opencode");
+        assert.ok(fs.existsSync(path.join(database, "opencode-ricky.db")));
+        activate("official");
+        assert.deepEqual(select({ saved: selection }), selection);
+        const followup = submit("legacy-followup", "b", first);
+        await worker(followup);
+        assert.equal(store.summary(followup).result_status, "success", JSON.stringify({ summary: store.summary(followup), calls, journalEvents }));
+        assert.deepEqual(followup.handle, first.handle);
+        assert.equal(followup.modelConfig, selection.modelConfig);
+        assert.deepEqual(fs.readFileSync(selection.modelConfig), snapshot);
+        assert.deepEqual(fs.readFileSync(store.filename(first.id)), record);
+        const upgradedLaunches = fs.readFileSync(launches, "utf8").trim().split("\n").slice(oldLaunches.length);
+        assert.ok(upgradedLaunches.length && upgradedLaunches.every((name) => name === "official"));
+        assert.equal(fs.existsSync(path.join(database, "opencode.db")), false);
+        const main = calls.filter((call) => call.role === "main");
+        assert.equal(main.length, 2);
+        assert.ok(main[1].priorPrompt && main[1].followup);
+        assert.deepEqual([main[1].provider, main[1].model, main[1].effort], [provider, model, variant]);
+        assert.equal(notifications.length, 2);
+        console.log(JSON.stringify({ provider, model, variant, calls, acpx_upgrade: ["0.21.1", "0.24.0"],
+          upgraded_same_session: true, unchanged_snapshot: true, callbacks: notifications.length }));
+        return;
+      }
+      if (cancel) {
+        const requestCancel = (task) => {
+          const value = spawnSync(process.execPath, [path.join(root, "active/task-cli.mjs"), "cancel", task.id], { env, cwd, encoding: "utf8", timeout: 5000 });
+          assert.equal(value.status, 0, value.stderr);
+          const summary = JSON.parse(value.stdout);
+          assert.equal(summary.request_id, task.requestId);
+          assert.equal(summary.cancel_status, "unconfirmed");
+        };
+        const before = submit("cancel-before-dispatch", "c");
+        requestCancel(before);
+        await worker(before);
+        assert.equal(before.result.source, "before_dispatch");
+        assert.equal(store.summary(before).cancel_status, "confirmed");
+        assert.equal(fs.existsSync(launches), false);
+        assert.equal(calls.length, 0);
+
+        const first = submit("cancel-in-flight", "a");
+        const active = worker(first);
+        let silentMs;
+        try {
+          await until(() => silentRequest !== undefined, "first tool-enabled business request on the wire");
+          await pause(1600);
+          silentMs = Math.round(performance.now() - silentRequest);
+          assert.equal(first.result, undefined);
+          assert.equal(journalEvents.some((event) => event.requestId === first.requestId && event.update === "agent_message_chunk"), false);
+          requestCancel(first);
+        } finally {
+          await active;
+        }
+        assert.equal(store.summary(first).result_status, "cancelled", JSON.stringify({ calls, journalEvents }));
+        assert.equal(store.summary(first).cancel_status, "confirmed");
+        const followup = submit("after-cancel", "b", first);
+        await worker(followup);
+        assert.equal(store.summary(followup).result_status, "success", JSON.stringify({ calls, journalEvents }));
+        assert.deepEqual(followup.handle, first.handle);
+        assert.equal(calls.filter((call) => call.role === "main").length, 2);
+        assert.deepEqual(notifications.map((item) => item.status), ["cancelled", "cancelled", "success"]);
+        console.log(JSON.stringify({ provider, model, variant, calls, cancelled_request: first.requestId, silent_ms_before_cancel: silentMs,
+          main_events_before_cancel: 0, pre_dispatch: before.result.source, same_session: true, callbacks: notifications.length }));
+        return;
+      }
+      if (single) {
+        const task = submit("first-business-request", "a");
+        await worker(task);
+        assert.equal(notifications.length, 1);
+        const summary = store.summary(task);
+        if (unavailable) {
+          assert.equal(summary.terminal_source, "before_dispatch", JSON.stringify({ summary, calls }));
+          assert.equal(task.dispatchedAt, undefined);
+          assert.deepEqual(calls, []);
+        } else {
+          assert.equal(summary.result_status, "success", JSON.stringify({ summary, calls, journalEvents }));
+          const main = calls.filter((call) => call.role === "main");
+          assert.equal(main.length, 1);
+          assert.deepEqual([main[0].provider, main[0].model, main[0].effort], [provider, model, variant]);
+          assert.ok(calls.some((call) => call.role === "title" && call.provider === provider && call.model === "gpt-6.2-sol" && call.effort === "medium"));
+        }
+        console.log(JSON.stringify({ provider, model, variant, calls, callback: summary.result_status, terminal: summary.terminal_source }));
+        return;
+      }
       if (routing) {
         const task = submit("agent-routes", "a");
-        await new TaskWorker(store, { runtime, pollMs: 100 }).run(task); handle = task.handle;
+        await worker(task);
         assert.equal(store.summary(task).result_status, "success", JSON.stringify({ calls, journalEvents }));
         assert.equal(notifications.length, 1);
         for (const role of ["main", "title", "explore", "general", "override"]) {
@@ -206,39 +384,35 @@ print(json.dumps(runtime.launch_selection({'install_root':sys.argv[1],'workspace
         return;
       }
       const failed = submit("failed-response", "f");
-      const worker = () => new TaskWorker(store, { runtime, pollMs: 100 });
-      // This fixture deliberately reuses the native client for a second turn;
-      // production workers each detach their own client at exit.
-      runtime.shutdown = async () => {};
-      await worker().run(failed); handle = failed.handle;
+      await worker(failed);
       const firstResult = store.summary(failed, { output: true });
       assert.equal(firstResult.result_status, "error");
       assert.equal(firstResult.terminal_source, "watchSession.turn_result");
       assert.equal(firstResult.callback_output.includes("Synthetic response stream failure"), false);
       failing = false;
-      const success = submit("followup", "s");
-      await worker().run(success);
+      const success = submit("followup", "s", failed);
+      await worker(success);
       assert.equal(store.summary(success).result_status, "success", JSON.stringify({ calls, journalEvents }));
       assert.equal(store.summary(success, { output: true }).output, "Published loopback result");
-      assert.equal(success.handle.acpxRecordId, handle.acpxRecordId);
-      const resumed = submit("after-compaction", "r");
-      await worker().run(resumed);
+      assert.deepEqual(success.handle, failed.handle);
+      const resumed = submit("after-compaction", "r", success);
+      await worker(resumed);
       assert.equal(store.summary(resumed).result_status, "success");
-      assert.equal(resumed.handle.acpxRecordId, handle.acpxRecordId);
+      assert.deepEqual(resumed.handle, failed.handle);
       assert.equal(notifications.length, 3);
-      assert.ok(calls.some((call) => call.effort === "max"));
+      assert.ok(calls.some((call) => call.effort === variant));
       assert.ok(calls.some((call) => call.role === "title" && call.effort === "medium"));
-      assert.ok(calls.every((call) => call.model === "gpt-6.2-sol" && call.provider === provider));
+      assert.ok(calls.every((call) => call.model === (call.role === "title" ? "gpt-6.2-sol" : model) && call.provider === provider));
       assert.ok(calls.filter((call) => call.role === "title").every((call) => call.transport === "http"));
       assert.ok(calls.filter((call) => call.role === "title").every((call) => !call.compact && !call.checkpoint));
       assert.ok(calls.some((call) => call.toolOutput));
       assert.ok(upgrades.length > 0);
       assert.ok(upgrades.every((upgrade) => upgrade.path === `/${provider}/v1/responses` && upgrade.beta === "responses_websockets=2026-02-06"));
-      assert.ok(calls.filter((call) => call.effort === "max").every((call) => call.transport === (rejectUpgrade ? "http" : "websocket")));
+      assert.ok(calls.filter((call) => call.effort === variant).every((call) => call.transport === (rejectUpgrade ? "http" : "websocket")));
       const compactions = calls.filter((call) => call.compact);
       assert.equal(compactions.length, 1, JSON.stringify(calls));
       assert.equal(compactions[0].transport, rejectUpgrade ? "http" : "websocket");
-      const after = calls.slice(calls.indexOf(compactions[0]) + 1).filter((call) => call.effort === "max");
+      const after = calls.slice(calls.indexOf(compactions[0]) + 1).filter((call) => call.effort === variant);
       assert.ok(after.length >= 2);
       assert.ok(after[0].checkpoint, JSON.stringify(calls));
       assert.ok(after.every((call) => !call.oldToolCall && !call.toolOutput));
@@ -247,8 +421,8 @@ print(json.dumps(runtime.launch_selection({'install_root':sys.argv[1],'workspace
       console.log(JSON.stringify({ provider, rejected_upgrade: rejectUpgrade, upgrades: upgrades.length, calls,
         same_session: true, callbacks: notifications.length }));
     } finally {
-      if (handle) await runtime.close({ handle, reason: "published fixture cleanup" }).catch(() => {});
-      await shutdown();
+      await cleanup?.().catch(() => {});
+      process.chdir(priorDirectory);
       for (const ws of sockets.clients) ws.terminate();
       sockets.close();
       server.closeAllConnections();

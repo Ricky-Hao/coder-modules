@@ -50,7 +50,8 @@ HOME/profile 沿 fd 访问且不跟随链接；安装在祖先校验后使用绝
 内含所需 helper；调用方无需复制源码、传 `file()` 或让 Agent 配置依赖模块输出。
 同 UID、Workspace ID 和文件系统上的重复启动会核验并复用缓存。实际源码/settings 变化
 生成新 fingerprint 版本；失败回退原 active。已有版本、任务、session、cache 和卷上兄弟目录
-全部保留，不迁移、不自动删除。新版本仅使用 `runtime/tasks-v3/`，不扫描旧 `runtime/tasks/`。
+全部保留。模块不迁移或自动删除这些数据。旧 active 可用于安装失败回退，OpenCode 打开数据库后的
+降级兼容性需另行核实。新版本仅使用 `runtime/tasks-v3/`，不扫描旧 `runtime/tasks/`。
 记录支持边界见 [TASKS.md](TASKS.md#当前持久格式)。
 
 ### 专用 root-owned 0777 PVC 的显式准备
@@ -135,17 +136,14 @@ python3 -B opencode/build_bundle.py --check
 | `start_blocks_login` | `true` |
 | `install_timeout` | 1200 秒 |
 
-OpenCode 固定为公开 prerelease
-[v2.2.0-ricky.1](https://github.com/Ricky-Hao/opencode/releases/tag/v2.2.0-ricky.1)，
-asset `opencode-linux-x64-baseline-v2.2.0-ricky.1.tar.gz`，SHA256
-`09ed8c564754413a7296c12ce147c4b60d98456dc3815db71b399e093ad7ddcd`。
-tag 源码为 `9291b46db483415e1c9bdaa72f8e48637e3f7b49`，基于 upstream v2.2.0
-`1097e2668b1e08ad63bdf0b1c4860b9bc01e420c`。私有 Node 为 **22.23.4**，acpx 为 **0.21.1**。
-不使用 dirty 构建或 moving latest。完整 provenance 见 [UPGRADE.md](UPGRADE.md)。
+OpenCode 固定为 `anomalyco/opencode` 官方 **v2.5.1**，tag 对应源码
+`d98c6c183c72d0f9aa66108721b2a27c04936df2`。`opencode-linux-x64-baseline.tar.gz` 的 SHA256 为
+`44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def`。私有 Node 为 **22.23.4**，
+acpx 为 npm **0.24.0**。发行资产及二进制摘要见 [UPGRADE.md](UPGRADE.md)。
 
 覆盖 OpenCode 须提供完整 `release = { tag, asset, sha256 }` 并先审阅发行物。
-安装核 tag/asset、摘要、metadata、属主和缓存 inventory；不覆盖 Node/acpx 的 pin。
-接口按上述当前版本维护，覆盖发行物不意味着旧协议受支持。
+安装校验官方 tag/asset、固定摘要、唯一 `opencode` 可执行成员、运行版本、属主和缓存 inventory。
+Node 和 acpx 有独立 pin，覆盖 OpenCode 发行物时继续使用这两个固定版本。
 
 <a id="coder-task-activity"></a>
 ## Coder 任务活动
@@ -176,10 +174,11 @@ TTL、deadline 或模板 activity bump。实际续期还取决于 Coder 的 auto
 
 ## Provider、模型和 MCP
 
-内置 `env` profile 恰好包含 **copilot、codex**，两者模型定义完整相同，使用 OpenAI Responses，
-不启用官方 Copilot/Codex 登录。默认主模型为 **codex/gpt-6.2-sol / max**，title、explore 为同 Provider
-Sol/medium。其他 Provider 保持禁用。四个独立变量、任务 JSON 选择及外部配置见
-[PROVIDERS.md](PROVIDERS.md)。两个 Provider 的 session 主请求默认使用原生 Responses WebSocket，
+内置 `env` profile 恰好包含 **copilot、codex**，均使用 OpenAI Responses。两者提供相同定义的
+`gpt-6.3-astra`、`gpt-6.2-sol` 和 `gpt-6.2-astra`。默认主模型为 **codex/gpt-6.3-astra / high**。
+仅指定 copilot 时使用 **copilot/gpt-6.3-astra / high**。title、explore 为同 Provider 的 6.2
+Sol/medium。官方 Copilot/Codex 登录及其他 Provider 保持禁用。四个独立变量、任务 JSON
+选择及外部配置见 [PROVIDERS.md](PROVIDERS.md)。两个 Provider 的 session 主请求默认使用原生 Responses WebSocket，
 连接失败沿原生 HTTP fallback，并默认启用 native 远程压缩；上游须支持 compaction trigger
 及加密 checkpoint。独立的同 Provider title/medium 请求仍使用 HTTP/SSE。
 已有 task/session 沿保存的 profile 保留原策略，新任务采用新默认。catalog 不证明服务访问权、价格或可用性。
@@ -188,9 +187,11 @@ Sol/medium。其他 Provider 保持禁用。四个独立变量、任务 JSON 选
 | --- | ---: | ---: | ---: | --- |
 | `gpt-6.2-sol` | 400000 | 272000 | 128000 | max |
 | `gpt-6.2-astra` | 400000 | 272000 | 128000 | medium |
+| `gpt-6.3-astra` | 400000 | 272000 | 128000 | high |
 
-保留完整 cost/capabilities/settings 和 low/medium/high/xhigh/max variants。
-固定 fork 的 `SessionCompaction.calculateCeiling` 在显式 buffer 下取 input-buffer，
+模型配置包含完整 cost/capabilities/settings 和 low/medium/high/xhigh/max variants。
+6.3 Astra 的价格、限制、能力和 variants 沿用 6.2 Astra 的本地兼容配置，上游情况尚未核实。
+固定 OpenCode 的 `SessionCompaction.calculateCeiling` 在显式 buffer 下取 input-buffer，
 不再减 output。input=272000、buffer=13600 时，估算 prompt 258400 触发压缩，
 上下文留 141600=128000+13600 tokens。`SessionModelRequest.outputLimit` 另按剩余上下文
 和未测 input 的 15% 余量拟合 output。这是预算阈值，不能保证大 turn 或估算误差不会溢出。
@@ -221,19 +222,19 @@ list/status/result/doctor）先同步私有中心
 OpenCode 实际加载位置为 `<install_root>/runtime/config/opencode/AGENTS.md`，
 它是快照正文的托管 hardlink，以临时文件加 atomic replace 发布，保持原生 watcher 使用的
 全局路径。完整通用包位于该配置目录的 `skills/agent-config/`，链接到同一共享快照。
-引用文件、脚本与 license 随完整仓库保留。固定 fork 原生发现配置目录的 `skill/skills`；
+引用文件、脚本与 license 随完整仓库保留。固定 OpenCode 原生发现配置目录的 `skill/skills`；
 本模块不依赖 `.agents/skills` 的原生发现。项目 `.agents/skills` 按通用正文约定按需读取，
 不是可执行 hook。已有 unmanaged AGENTS 或 `skills/agent-config` 会报冲突，须由用户先整理；
 其他 Skill、旧任务、session 和 cache 保留。
 
 全局文件与 Skill 入口分别原子替换。同步成功返回前两处均完成；普通发布错误回退旧版。
 这不是跨路径事务：并发读取或进程在两次替换间中断时，可观察到两个不同但完整的版本；
-下一公共入口在同步锁内校正中断状态。固定 fork 会缓存全局文件的 canonical 路径，
+下一公共入口在同步锁内校正中断状态。固定 OpenCode 会缓存全局文件的 canonical 路径，
 因此不能用单个 generation 软链同时提供跨路径原子切换和已有会话热更新。
 锁等待超时时明确报 `busy`，保留缓存并停止原命令。
 
 第三方 Skill 只消费中心审阅的版本，不在启动时另追 upstream。全局正文对所有会话共用，
-不做每个 task 的规则快照。固定 fork 的 instruction/skill watcher 会重载配置；
+不做每个 task 的规则快照。固定 OpenCode 的 instruction/skill watcher 会重载配置；
 隔离固定二进制已验证：同一 ACP session 的下一请求收到新全局正文及新增 Skill，
 新 session 同样读取新版。Skill 正文与引用文件通过原生工具实际加载。
 验证使用中心完整包、本地测试 Git 更新、合成标记与 loopback Responses；
@@ -279,8 +280,9 @@ Provider 须用 HTTPS，loopback 可 HTTP；MCP 支持 HTTP(S)，需要传输保
 模块自有内容地址与原字节一致的 profile 允许发布临时名留下的多链接；类型、UID、0600 仍校验。
 运行与续接共用该校验，私密输入和其他安装文件仍须单链接。
 
-非空 `OPENCODE_MODULE_CONFIG` 优先于内置 profile。`none` 无外部配置时保留显式
-ACP readiness 模型/环境契约；任务 launch 仍须有完整模型配置。help/version 不要求凭据。
+非空 `OPENCODE_MODULE_CONFIG` 优先于内置 profile。`none` 无外部配置时，直接 `opencode acp`
+使用官方原生配置与会话行为。任务 launch 仍要求完整模型定义，并在派发前确认精确 provider/model。
+`help` 和 `version` 不要求凭据。
 `--module-profile-info` 只报告来源、选择和变量名，不读取凭据或联系服务。
 新 launch 和 direct acpx 默认 approve-all，显式较小模式仍尊重；noninteractive-deny 和原生 policy 拒绝保留。
 continue 省略权限沿原 task 保存值。初始化只给新建 acpx config 写 approve-all，不改已有 config；

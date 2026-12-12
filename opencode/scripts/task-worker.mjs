@@ -106,9 +106,10 @@ export class TaskWorker {
       if (this.cancelRequested()) { this.beforeDispatch("CANCELLED", true); return; }
       if (this.store.remaining(task) <= 0) { this.timeout(); return; }
       task.phase = "dispatched"; task.dispatchedAt = this.store.now(); this.write();
+      if (this.cancelRequested()) { delete task.dispatchedAt; this.beforeDispatch("CANCELLED", true); return; }
       this.startActivity();
       let turn;
-      try { turn = this.runtime.startTurn({ handle, text: input.prompt, mode: "prompt", requestId: task.requestId }); }
+      try { this.turn = turn = this.runtime.startTurn({ handle, text: input.prompt, mode: "prompt", requestId: task.requestId }); }
       catch (error) { this.observation(error); return; }
       // 固定 acpx 的本地队列无上限；关闭旁路，仅 journal 聚合文本。
       turn.closeStream().catch((error) => { if (this.alive) this.observation(error); });
@@ -183,7 +184,7 @@ export class TaskWorker {
     this.task = task; this.box = this.store.outbox(task); this.alive = true;
     const controller = new AbortController(), stop = () => controller.abort();
     signal.addEventListener("abort", stop, { once: true }); if (signal.aborted) stop();
-    let journal, delivery, cancellation, setup;
+    let journal, delivery, setup, cancelAttempted = false;
     try {
       if (task.phase === "preparing") throw new TaskError("PREPARATION_INCOMPLETE", { stage: "prepare", field: task.step });
       if (task.phase === "ready") {
@@ -195,6 +196,11 @@ export class TaskWorker {
       while (!controller.signal.aborted) {
         if (this.failure) throw this.failure;
         if (task.phase === "ready" && this.cancelRequested()) this.beforeDispatch("CANCELLED", true);
+        if (!task.result && this.turn && !cancelAttempted && this.cancelRequested()) {
+          cancelAttempted = true;
+          // 继续观察原请求。取消调用完成或失败均不决定原请求的终态。
+          void Promise.resolve().then(() => this.turn.cancel()).catch(() => {});
+        }
         this.timeout();
         this.updateActivity();
         if (task.dispatchedAt && !this.runtime && !setup && !task.result) {
@@ -214,10 +220,6 @@ export class TaskWorker {
         }
         if (deliver && !delivery && this.box?.state === "pending" && this.box.nextAttemptAt <= this.store.now())
           delivery = this.deliver().catch((error) => { this.failure = error; }).finally(() => { delivery = undefined; });
-        if (!task.result && task.dispatchedAt && this.runtime && !cancellation && this.cancelRequested()) {
-          cancellation = within(this.runtime.cancelRequest({ handle: task.handle, requestId: task.requestId }), this.ioMs)
-            .catch(() => {}).finally(() => { cancellation = undefined; });
-        }
         if (this.dirty) this.write();
         if (drained && this.box && (!deliver || this.box.state !== "pending") && !delivery &&
             (!this.activity || !this.activityStarted || this.activityFinal && !this.activityPending)) return;

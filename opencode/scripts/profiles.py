@@ -121,8 +121,14 @@ def task_configuration(config, model=None, variant=None, *, route_agents=False):
         raise ValueError('INVALID_MODEL')
     effort = variant if variant is not None else selected.get('variant', definition.get('settings', {}).get('reasoningEffort'))
     selected = selection(selected['id'], effort)
-    if effort is not None and effort not in [item['id'] for item in definition.get('variants', [])]:
-        raise ValueError('INVALID_VARIANT')
+    if effort is not None:
+        chosen = next((item for item in definition.get('variants', []) if item['id'] == effort), None)
+        if chosen is None:
+            raise ValueError('INVALID_VARIANT')
+        # ACP starts with its default effort. A variant ID in model is not applied to that turn.
+        settings = chosen.get('settings', {})
+        if 'reasoningEffort' in settings:
+            definition.setdefault('settings', {})['reasoningEffort'] = settings['reasoningEffort']
     config['model'] = {'providerID': provider, 'model': model_id, **({'variant': effort} if effort else {})}
     if route_agents:
         for name in ('title', 'explore'):

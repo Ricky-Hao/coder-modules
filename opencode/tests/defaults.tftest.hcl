@@ -30,9 +30,9 @@ run "agent_only" {
   }
   assert {
     condition = var.runtime_profile == "env" && local.release == {
-      tag    = "v2.2.0-ricky.1"
-      asset  = "opencode-linux-x64-baseline-v2.2.0-ricky.1.tar.gz"
-      sha256 = "09ed8c564754413a7296c12ce147c4b60d98456dc3815db71b399e093ad7ddcd"
+      tag    = "v2.5.1"
+      asset  = "opencode-linux-x64-baseline.tar.gz"
+      sha256 = "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
     }
     error_message = "Default profile and public release pin changed."
   }
@@ -125,9 +125,22 @@ run "invalid_release" {
   variables {
     agent_id = "22222222-2222-4222-8222-222222222222"
     release = {
-      tag    = "v2.2.0-ricky.1"
+      tag    = "v2.5.1"
       asset  = "mismatched.tar.gz"
       sha256 = "not-a-digest"
+    }
+  }
+  expect_failures = [var.release]
+}
+
+run "legacy_release_override_rejected" {
+  command = plan
+  variables {
+    agent_id = "22222222-2222-4222-8222-222222222222"
+    release = {
+      tag    = "v2.2.0-ricky.1"
+      asset  = "opencode-linux-x64-baseline-v2.2.0-ricky.1.tar.gz"
+      sha256 = "09ed8c564754413a7296c12ce147c4b60d98456dc3815db71b399e093ad7ddcd"
     }
   }
   expect_failures = [var.release]

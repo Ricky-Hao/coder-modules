@@ -10,7 +10,7 @@ import fcntl
 # 固定本次版本。
 VERSION = Path(__file__).resolve().parent
 sys.path.insert(0, str(VERSION))
-from safety import ancestors, directory, owner, regular, sync_directory
+from safety import ACPX_PACKAGE, acpx_entry, ancestors, directory, owner, regular, sync_directory
 import profiles
 import git_ssh
 import agent_config
@@ -39,6 +39,10 @@ def environment(environ, root, profile='none', workspace_id=None, arguments=(), 
                   'XDG_CACHE_HOME': str(state / 'cache'), 'XDG_STATE_HOME': str(state / 'state'),
                   'TMPDIR': str(state / 'tmp'), 'OPENCODE_CONFIG_DIR': str(state / 'config/opencode'),
                   'OPENCODE_DISABLE_AUTOUPDATE': 'true'})
+    # The previous release used its channel name for the SQLite file.
+    legacy_db = state / 'data/opencode/opencode-ricky.db'
+    if 'OPENCODE_DB' not in child and child.get('OPENCODE_DISABLE_CHANNEL_DB') not in ('1', 'true') and legacy_db.is_file():
+        child['OPENCODE_DB'] = str(legacy_db)
     config_path = task['modelConfig'] if task else child.get('OPENCODE_MODULE_CONFIG')
     model = task.get('model') if task else None
     if profiles.harmless(list(arguments)):
@@ -60,20 +64,13 @@ def environment(environ, root, profile='none', workspace_id=None, arguments=(), 
     if model is not None:
         if profiles.selection(config['model']) != model:
             raise ValueError('TASK_MODEL_CONFIG_CONFLICT')
-    if config is not None:
-        if config.get('model') is not None:
-            selected = profiles.selection(config['model'])
-            # 显式模型不能继承环境中残留的 variant。
-            child.pop('OPENCODE_ACP_REQUIRED_VARIANT', None)
-            child['OPENCODE_ACP_REQUIRED_MODEL'] = selected['id']
-            if selected.get('variant'):
-                child['OPENCODE_ACP_REQUIRED_VARIANT'] = selected['variant']
-    target = child.get('OPENCODE_ACP_REQUIRED_MODEL')
-    if target and not re.fullmatch(r'[^/\s]+/\S+', target):
-        raise ValueError('invalid explicit provider/model target')
-    deadline = child.setdefault('OPENCODE_ACP_CATALOG_TIMEOUT_MS', '30000')
-    if not deadline.isascii() or not deadline.isdecimal() or not 100 <= int(deadline) <= 120000:
-        raise ValueError('invalid catalog deadline')
+        # acpx matches sessions using the original config path in argv. Only OpenCode needs
+        # the effective config when a saved snapshot predates the base effort setting.
+        before = profiles.encoded(config)
+        if profiles.task_configuration(config) != model:
+            raise ValueError('TASK_MODEL_CONFIG_CONFLICT')
+        if profiles.encoded(config) != before:
+            child['OPENCODE_CONFIG'] = str(profiles.materialize(root, workspace_id, config))
     return child
 
 
@@ -135,6 +132,8 @@ def launch_selection(settings, request):
         failed = True
     if failed:
         raise SelectionError('model_config', 'read_failed')
+    if saved and profiles.selection(config['model']) != saved['model']:
+        raise SelectionError('model_config', 'invalid')
     profile = saved['modelProfile'] if saved else 'external' if config_path else 'env'
     default = saved['model'] if saved else profiles.selection(config.get('model'))
     provider, model = default['id'].split('/', 1)
@@ -149,6 +148,8 @@ def launch_selection(settings, request):
             config = current
     model = profiles.task_configuration(config, target if changed or saved else None, variant,
                                         route_agents=profile == 'env' and not saved)
+    if saved:
+        return {'model': model, 'modelConfig': saved['modelConfig'], 'modelProfile': profile}
     failed = False
     try:
         snapshot = profiles.materialize(Path(settings['install_root']), settings['workspace_id'], config)
@@ -265,13 +266,15 @@ def main():
         child = git_ssh.environment(child, root)
     else:
         child = environment(os.environ, root, profile, settings['workspace_id'], task_arguments, task)
-    if tool == 'opencode' and 'acp' in arguments and not child.get('OPENCODE_ACP_REQUIRED_MODEL'):
-        raise ValueError('ACP requires an explicit provider/model from config or environment')
     if tool == 'opencode':
         binary, argv = VERSION / 'opencode', opencode_arguments(arguments)
     elif tool == 'acpx':
         # 私有 Node 不进 PATH。
-        binary, argv = VERSION / 'node/bin/node', [str(VERSION / 'node_modules/acpx/dist/cli.js'), *acpx_arguments(arguments)]
+        package = VERSION / ACPX_PACKAGE
+        regular(package)
+        cli = VERSION / acpx_entry(json.loads(package.read_text()))
+        regular(cli)
+        binary, argv = VERSION / 'node/bin/node', [str(cli), *acpx_arguments(arguments)]
     else:
         binary, argv = VERSION / 'node/bin/node', [str(VERSION / 'task-cli.mjs'), *arguments]
     regular(binary)

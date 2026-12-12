@@ -1,5 +1,5 @@
 {
-  "model": {"providerID": "codex", "model": "gpt-6.2-sol", "variant": "max"},
+  "model": {"providerID": "codex", "model": "gpt-6.3-astra", "variant": "high"},
   "providers": {
     "copilot": {
       "name": "Copilot",
@@ -19,6 +19,14 @@
           "name": "GPT-6.2 Sol",
           "settings": {"reasoningEffort": "max"},
           "cost": [{"input": 2, "output": 10, "cache": {"read": 0.1, "write": 2.5}}, {"tier": {"type": "context", "size": 272000}, "input": 4, "output": 15, "cache": {"read": 0.2, "write": 5}}],
+          "limit": {"context": 400000, "input": 272000, "output": 128000},
+          "capabilities": {"tools": true, "input": ["text", "image"], "output": ["text"]},
+          "variants": [{"id": "low", "settings": {"reasoningEffort": "low"}}, {"id": "medium", "settings": {"reasoningEffort": "medium"}}, {"id": "high", "settings": {"reasoningEffort": "high"}}, {"id": "xhigh", "settings": {"reasoningEffort": "xhigh"}}, {"id": "max", "settings": {"reasoningEffort": "max"}}]
+        },
+        "gpt-6.3-astra": {
+          "name": "GPT-6.3 Astra",
+          "settings": {"reasoningEffort": "high"},
+          "cost": [{"input": 10, "output": 50, "cache": {"read": 1, "write": 12.5}}, {"tier": {"type": "context", "size": 200000}, "input": 20, "output": 75, "cache": {"read": 2, "write": 25}}],
           "limit": {"context": 400000, "input": 272000, "output": 128000},
           "capabilities": {"tools": true, "input": ["text", "image"], "output": ["text"]},
           "variants": [{"id": "low", "settings": {"reasoningEffort": "low"}}, {"id": "medium", "settings": {"reasoningEffort": "medium"}}, {"id": "high", "settings": {"reasoningEffort": "high"}}, {"id": "xhigh", "settings": {"reasoningEffort": "xhigh"}}, {"id": "max", "settings": {"reasoningEffort": "max"}}]
@@ -43,6 +51,14 @@
           "name": "GPT-6.2 Sol",
           "settings": {"reasoningEffort": "max"},
           "cost": [{"input": 2, "output": 10, "cache": {"read": 0.1, "write": 2.5}}, {"tier": {"type": "context", "size": 272000}, "input": 4, "output": 15, "cache": {"read": 0.2, "write": 5}}],
+          "limit": {"context": 400000, "input": 272000, "output": 128000},
+          "capabilities": {"tools": true, "input": ["text", "image"], "output": ["text"]},
+          "variants": [{"id": "low", "settings": {"reasoningEffort": "low"}}, {"id": "medium", "settings": {"reasoningEffort": "medium"}}, {"id": "high", "settings": {"reasoningEffort": "high"}}, {"id": "xhigh", "settings": {"reasoningEffort": "xhigh"}}, {"id": "max", "settings": {"reasoningEffort": "max"}}]
+        },
+        "gpt-6.3-astra": {
+          "name": "GPT-6.3 Astra",
+          "settings": {"reasoningEffort": "high"},
+          "cost": [{"input": 10, "output": 50, "cache": {"read": 1, "write": 12.5}}, {"tier": {"type": "context", "size": 200000}, "input": 20, "output": 75, "cache": {"read": 2, "write": 25}}],
           "limit": {"context": 400000, "input": 272000, "output": 128000},
           "capabilities": {"tools": true, "input": ["text", "image"], "output": ["text"]},
           "variants": [{"id": "low", "settings": {"reasoningEffort": "low"}}, {"id": "medium", "settings": {"reasoningEffort": "medium"}}, {"id": "high", "settings": {"reasoningEffort": "high"}}, {"id": "xhigh", "settings": {"reasoningEffort": "xhigh"}}, {"id": "max", "settings": {"reasoningEffort": "max"}}]

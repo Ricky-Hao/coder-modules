@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +14,33 @@ import test_install as fixtures
 sys.path.insert(0, str(fixtures.SCRIPTS))
 import prepare_volume
 import safety
+
+
+class VolumeActiveLinkTests(unittest.TestCase):
+    def test_child_snapshot_accepts_official_and_retired_release_paths(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TEST_TMP_ROOT')) as temp:
+            mount = Path(temp)
+            child = mount / 'toolset'
+            child.mkdir(mode=0o700)
+            (child / 'versions').mkdir(mode=0o700)
+            marker = child / 'owner.json'
+            marker.write_text(json.dumps({'schema': 1, 'uid': os.getuid(), 'workspace_id': 'test-workspace'}))
+            marker.chmod(0o600)
+            active = child / 'active'
+            fd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for tag in ('v2.2.0-ricky.1', 'v2.5.1'):
+                    target = Path('versions') / (tag + '-' + 'a' * 20)
+                    (child / target).mkdir(mode=0o700)
+                    active.symlink_to(target)
+                    self.assertTrue(prepare_volume.child_snapshot(fd, 'test-workspace'))
+                    self.assertEqual(os.readlink(active), str(target))
+                    active.unlink()
+                active.symlink_to('../foreign')
+                with self.assertRaisesRegex(ValueError, 'active'):
+                    prepare_volume.child_snapshot(fd, 'test-workspace')
+            finally:
+                os.close(fd)
 
 
 @unittest.skipUnless(os.getuid() == 0, 'root preparation fixtures require root; nonroot refusal tested separately')

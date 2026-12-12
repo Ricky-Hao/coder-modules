@@ -45,10 +45,28 @@ test("unknown notification, observation error and cancel intent retain activity 
   await until(() => f.result().callback_state === "delivered");
   f.runtime.result.resolve({ status: "failed", error: { detailCode: "WATCH_OUTCOME_UNKNOWN" } });
   save(f.store.filename(f.task.id, "cancel.request"), { requested: true });
-  const count = calls; await until(() => calls > count + 1);
+  const count = calls; await until(() => calls > count + 1 && f.runtime.cancels.length);
   assert.equal(f.result().coder_activity.reported_state, "working"); assert.equal(f.task.result, undefined);
+  assert.equal(f.result().cancel_status, "unconfirmed");
   f.runtime.push({ type: "turn_result", result: { status: "cancelled" } }); await running;
   assert.equal(f.result().coder_activity.reported_state, "idle"); assert.equal(f.result().callback_kind, "no_progress");
+  assert.equal(f.result().cancel_status, "confirmed"); assert.deepEqual(f.runtime.cancels, [f.task.requestId]);
+});
+test("one original turn.cancel before promptStarted; a stalled cancel leaves timeout, result and outbox live", async (t) => {
+  const f = fixture(t, { task: { noProgressMs: 1000 } }), pending = deferred();
+  f.runtime.onCancel = () => pending.promise;
+  const running = f.run(); await until(() => f.runtime.starts);
+  const intent = f.store.filename(f.task.id, "cancel.request");
+  save(intent, { requested: true }); await until(() => f.runtime.cancels.length);
+  assert.equal(f.result().started_at, null); assert.equal(f.result().cancel_status, "unconfirmed");
+  save(intent, { requested: true }); f.advance(1000);
+  await until(() => f.result().callback_state === "delivered");
+  const body = f.store.outbox(f.task).body;
+  f.runtime.push(text("late answer")); f.runtime.push({ type: "turn_result", result: { status: "completed" } });
+  await running;
+  assert.deepEqual(f.runtime.cancels, [f.task.requestId]);
+  assert.equal(f.result().result_status, "success"); assert.equal(f.result().cancel_status, "unconfirmed");
+  assert.equal(f.result().output, "late answer"); assert.equal(f.store.outbox(f.task).body, body);
 });
 test("one activity request in flight; terminal waits for final report and preserves sanitized errors", async (t) => {
   const pending = deferred(); let calls = 0;
@@ -182,10 +200,14 @@ test("worker interruption requires explicit recovery and does not replay", async
   const f = fixture(t), running = f.run(); await until(() => f.runtime.starts);
   f.stop.abort(); await running; assert.equal(f.store.load(f.task.id).result, undefined);
   const record = f.store.load(f.task.id), runtime = mockRuntime(record), stop = new AbortController();
+  save(f.store.filename(record.id, "cancel.request"), { requested: true });
   const worker = new TaskWorker(f.store, { runtime, fetcher: accepted, pollMs: 5 });
   const resumed = worker.run(record, { recover: true, signal: stop.signal });
+  await until(() => worker.runtime);
+  assert.equal(f.result().cancel_status, "unconfirmed");
   runtime.push(text("recovered")); runtime.push({ type: "turn_result", result: { status: "completed" } });
   await resumed; assert.equal(runtime.starts, 0); assert.equal(f.result().output, "recovered");
+  assert.deepEqual(runtime.cancels, []); assert.equal(f.result().cancel_status, "unconfirmed");
 });
 test("held HTTP delivery does not block late terminal or journal output", async (t) => {
   const post = deferred(), f = fixture(t, { task: { noProgressMs: 1000 }, fetcher: () => post.promise });

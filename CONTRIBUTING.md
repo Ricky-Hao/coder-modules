@@ -32,9 +32,11 @@ not establish live acceptance, publication or deployment.
 有 root 权限时，Python suite 还会降到 UID65534 验证非 root 启动；设置
 `NODE_FIXTURE_BINARY` 为可读取的固定 Node 路径。未运行的 fixture 须在交付中明列。
 
-修改 Provider/任务选模型时，还须运行 pinned acpx 的 runtime/CLI fixtures、相关
-Terraform mock/render，并用真实已发布 OpenCode 与本地候选做隔离 Responses/回调验收。
-检查默认 codex、显式 copilot 的主请求和 title 路由、session 固定选择、恢复与取消队列。
+修改 Provider、任务选模型或发行 pin 时，还须运行 pinned acpx 的 runtime/CLI fixtures、相关
+Terraform mock/render，并用当前固定官方 OpenCode 做隔离 Responses/回调验收。
+变更发行 pin 时，用旧固定二进制创建隔离会话，再用新版本验证冷续接和实际档位。
+检查默认 codex、显式 copilot 的主请求和 title 路由、精确模型不可用时拦截派发、恢复与取消队列。
+覆盖默认 codex、仅选 copilot、显式选 `gpt-6.3-astra` 时指定或省略 variant，以及两款 6.2 模型各自的 effort。
 只用合成凭据和 loopback，不因测试读取真实秘密或替换当前 toolset。
 
 Before Git delivery, verify no `.yml`/`.yaml` files remain under `.github/workflows`

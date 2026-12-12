@@ -17,6 +17,7 @@ opencode-task doctor [--quick]
 新 launch 默认 approve-all；continue 省略权限沿原保存值。本轮时限默认 900 秒。
 所有公共入口先同步中心全局规则/Skill；help/version/status/result/list/doctor 不改业务记录。
 恢复只用显式 recover，不重派原 request。
+cancel 保存意图。只有 cancel_status=confirmed 才表示取消已确认。
 accepted 不等于 started；canonical success 不证明业务目标完成。详见 TASKS.md。`;
 const invalid = () => { throw new TaskError("INVALID_ARGUMENTS", { stage: "validate", field: "arguments", action: "fix_input" }); };
 function options(names) {
@@ -72,14 +73,11 @@ async function main() {
   const id = args.shift();
   if (["status", "result", "cancel"].includes(command)) {
     if (args.length) invalid();
-    const task = store.load(id);
+    let task = store.load(id);
     if (command === "cancel") {
       if (task.result) throw new TaskError("TASK_TERMINAL", { stage: "cancel", field: "request" });
       save(store.filename(id, "cancel.request"), { requested: true });
-      if (task.dispatchedAt) {
-        try { const { cancelTask } = await import("./task-acp.mjs"); if (!await within(cancelTask(task), 3000)) throw new Error(); }
-        catch { throw new TaskError("CANCEL_UNCONFIRMED", { stage: "cancel", field: "request" }); }
-      }
+      task = store.load(id);
     }
     console.log(JSON.stringify(store.summary(task, { output: command === "result" }))); return;
   }

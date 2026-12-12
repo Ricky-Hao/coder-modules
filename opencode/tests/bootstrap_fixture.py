@@ -148,7 +148,7 @@ def execute_fixture():
             source = node
         else:
             selected = namespace['BUNDLE']['config']
-            required = ('https://github.com/Ricky-Hao/opencode/releases/download/' +
+            required = ('https://github.com/anomalyco/opencode/releases/download/' +
                         selected['release_tag'] + '/' + selected['release_asset'])
             assert url == required and expected == selected['release_sha256']
             source = Path(config['release'])

@@ -47,7 +47,10 @@ class DoctorTests(unittest.TestCase):
         self.assertFalse(value['read_only'])
         self.assertTrue(value['agent_config_sync'])
         self.assertEqual(value['runtime']['node'], '22.23.4')
-        self.assertEqual(value['runtime']['acpx'], '0.21.1')
+        self.assertEqual(value['runtime']['acpx'], '0.24.0')
+        self.assertEqual(value['runtime']['opencode'], 'v2.5.1')
+        self.assertEqual(value['runtime']['evidence'], 'installed_inventory')
+        self.assertFalse((self.root / 'active/metadata.json').exists())
         self.assertFalse(value['runtime']['executed'])
         self.assertEqual(value['profile']['source'], 'external')
         self.assertNotIn('inspect', value['features']['readonly_commands'])
@@ -63,6 +66,58 @@ class DoctorTests(unittest.TestCase):
                 self.assertTrue(value['ok'])
                 self.assertEqual(value['profile'], {'source': 'none', 'automatic_environment_names': []})
         self.assertEqual(snapshot(self.root), before)
+
+    def test_legacy_inventory_and_active_survive_failed_upgrade_then_new_install(self):
+        active = self.root / 'active'
+        version = active.resolve()
+        tag = 'v2.2.0-ricky.1'
+        retired = version.with_name(tag + '-' + 'a' * 20)
+        settings_file = version / 'settings.json'
+        settings = json.loads(settings_file.read_text())
+        settings.update(release_tag=tag, release_asset=f'opencode-linux-x64-baseline-{tag}.tar.gz')
+        settings_file.write_text(json.dumps(settings))
+        binary = version / 'opencode'
+        binary.write_text(binary.read_text().replace('v2.5.1', tag))
+        metadata = version / 'metadata.json'
+        metadata.write_text(json.dumps({'source_tag': tag, 'version': tag[1:],
+                                        'binary_sha256': fixtures.installer.digest(binary)}))
+        metadata.chmod(0o600)
+        for file in ('package.json', 'node_modules/acpx/package.json'):
+            package = version / file
+            package.write_text(package.read_text().replace('0.24.0', '0.21.1'))
+        manifest = version / 'installed.json'
+        identity = json.loads(manifest.read_text())['identity'] | settings | {'acpx': '0.21.1'}
+        manifest.write_text(json.dumps({'identity': identity, 'files': fixtures.installer.inventory(version)}))
+        version.rename(retired)
+        active.unlink()
+        active.symlink_to(retired.relative_to(self.root))
+        status_file = self.root / 'status.json'
+        status = json.loads(status_file.read_text())
+        status['active'] = os.readlink(active)
+        status['versions'].update(opencode=tag, acpx='0.21.1')
+        status_file.write_text(json.dumps(status))
+        old_state = self.root / 'runtime/data/session-fixture'
+        old_state.write_bytes(b'original session state')
+        before = snapshot(self.root)
+        for quick in (False, True):
+            value = diagnostics.doctor(self.root, quick=quick)
+            self.assertTrue(value['ok'], value)
+            self.assertEqual(value['runtime']['opencode'], tag)
+            self.assertEqual(value['runtime']['acpx'], '0.21.1')
+            self.assertEqual(value['runtime']['evidence'], 'installed_inventory_and_metadata')
+        self.assertEqual(snapshot(self.root), before)
+        old_inventory = snapshot(retired)
+
+        original_hash = self.fixture.bundle['config']['release_sha256']
+        self.fixture.bundle['config']['release_sha256'] = 'f' * 64
+        with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+            self.fixture.install()
+        self.assertEqual(active.resolve(), retired)
+        self.fixture.bundle['config']['release_sha256'] = original_hash
+        self.fixture.install()
+        self.assertEqual(json.loads(self.call().stdout)['runtime']['opencode'], 'v2.5.1')
+        self.assertEqual(snapshot(retired), old_inventory)
+        self.assertEqual(old_state.read_bytes(), b'original session state')
 
     def test_quick_skips_binary_reads_but_checks_scripts_and_rejects_unsafe_binary(self):
         original_read = os.read

@@ -21,10 +21,11 @@ deployment workflows are [archived](.github/workflows-archive/README.md), outsid
 This is source-level deactivation, not a change to repository Actions settings.
 Use [fork-local manual validation](CONTRIBUTING.md#fork-local-validation) before Git delivery.
 
-- [OpenCode module](opencode/README.md): pinned private runtime and
+- [OpenCode module](opencode/README.md) with official OpenCode v2.5.1, a pinned private runtime and
   [detached tasks/callback recovery](opencode/TASKS.md). This fork module is a
   source candidate; read its publication boundary before selecting a fixed revision.
-  内置 copilot、codex 默认使用 codex；四个独立环境变量及单任务选模型见
+  新任务默认 `codex/gpt-6.3-astra/high`，只选 copilot 时使用 `copilot/gpt-6.3-astra/high`。
+  四个独立环境变量及单任务选模型见
   [Provider 说明](opencode/PROVIDERS.md)。
   launcher 默认继承启动进程环境；模块目录覆盖和回调保护见
   [Launch environment](opencode/README.md#launch-environment)。
@@ -34,7 +35,7 @@ Use [fork-local manual validation](CONTRIBUTING.md#fork-local-validation) before
   查询只更新全局配置，不改写或重派业务 task。
   Agent 可通过现有 Workspace Bash 调用 [`launch`](opencode/TASKS.md#高层-launch-入口)，
    用私密 JSON 一次准备 Git worktree 并尝试派发；可选 origin 分支 `base`，默认 main。
-   续接保留原 SHA、session 和选择。
+   ACP 确认选中模型后派发一次业务 prompt，effort 取自私有任务快照。续接保留原 SHA、session 和选择。
    新 launch 默认 approve-all；continue 沿保存权限。受理不等于 started。
    task 仅用 `runtime/tasks-v3`；旧目录保留且不扫描。旧 submit/resolve 已删除。
    launch/status 直接提供安全事实与查询命令；task 单记录保留准备现场，worker 只派发一次。

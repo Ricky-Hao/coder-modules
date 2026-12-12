@@ -1,22 +1,23 @@
 # Provider 与任务选择
 
-内置 env profile 恰好提供 copilot、codex，均使用
-`@opencode/ai/providers/openai/responses`，完整模型定义相同。它们是本地别名，
-不启用官方登录；其余 Provider 保持禁用。模型为 **gpt-6.2-astra、gpt-6.2-sol**，
-默认主模型 **codex/gpt-6.2-sol / max**，title、explore 为同 Provider Sol/medium。
-不保留旧模型别名。完整元数据一致性、context/input/output 和 variants 回归保留；
-价格、上下文和输出元数据沿原配置保留，不视为新模型的上游承诺。
+内置 env profile 恰好提供 copilot、codex，均使用 `@opencode/ai/providers/openai/responses`。
+两者都是本地别名，官方登录及其余 Provider 保持禁用。两份目录均提供 **gpt-6.3-astra、gpt-6.2-astra、gpt-6.2-sol**，
+三款模型的完整定义一致。默认主模型为 **codex/gpt-6.3-astra / high**，仅指定 copilot 时为 **copilot/gpt-6.3-astra / high**。
+title、explore 使用同 Provider 的 6.2 Sol/medium。
 
-copilot、codex 的 Provider `settings` 均默认设置 `transport = "websocket"`，使用固定 fork 原生
+此前在原环境只读核对两条 `/models`，均返回 200，当时仅 codex 列出 `gpt-6.3-astra`。
+copilot 的 6.3 Astra 已配置，真实服务可用性待核实。该模型的价格、限制、能力和 variants 沿用 6.2 Astra 的本地兼容配置。
+
+copilot、codex 的 Provider `settings` 均默认设置 `transport = "websocket"`，使用固定 OpenCode 原生
 Responses WebSocket；各自独立的 env 引用不变。
-固定 fork 的 session 主请求消费此设置；独立的 title/medium 请求仍走 HTTP/SSE。
+固定 OpenCode 的 session 主请求消费此设置；独立的 title/medium 请求仍走 HTTP/SSE。
 WebSocket 使用 `/responses`、`response.create` 和原生连接/续接逻辑，不改模型或权限选择。
 原生实现会在连接/升级失败时回退 HTTP，并将该 session 保持在 HTTP；
 请求可能已发送后的中断仍按原生错误语义处理，不把任意中断说成透明回退。
 已有 task/session 沿保存的不可变 profile 保留原传输与压缩策略，不迁移或回写；
 新 task 才采用更新默认值。
 
-两个 Provider 的 `settings` 均默认设置 `compaction = {"type":"native"}`，复用固定 fork
+两个 Provider 的 `settings` 均默认设置 `compaction = {"type":"native"}`，复用固定 OpenCode
 原生远程压缩：上游返回不透明的加密 checkpoint，后续上下文使用该 checkpoint 和保留的近期
 用户消息。普通 summary 则由 OpenCode 调用 session 模型生成文本摘要。
 两者沿用现有自动压缩阈值，native 始终使用 session 模型，title/medium 路由不变。
@@ -60,21 +61,24 @@ CODEX 返回 200 但无压缩，它们与本模块使用的 trigger 是不同协
 
 | JSON 可选字段 | 主请求 | title / explore |
 | --- | --- | --- |
-| 全部省略 | codex/Sol/max | codex/Sol/medium |
-| `"provider":"copilot"` | copilot/Sol/max | copilot/Sol/medium |
-| `"model":"gpt-6.2-astra","variant":"high"` | codex/Astra/high | codex/Sol/medium |
-| `"variant":"medium"`（独立简单任务） | 默认 Sol/medium | 同 Provider Sol/medium |
-| `"variant":"xhigh"` | 默认 Sol/xhigh | 同 Provider Sol/medium |
+| 全部省略 | codex/6.3 Astra/high | codex/Sol/medium |
+| `"provider":"copilot"` | copilot/6.3 Astra/high | copilot/Sol/medium |
+| `"model":"gpt-6.2-sol"` | codex/Sol/max | codex/Sol/medium |
+| `"model":"gpt-6.2-astra","variant":"high"` | codex/6.2 Astra/high | codex/Sol/medium |
+| `"provider":"copilot","model":"gpt-6.3-astra"` | copilot/6.3 Astra/high | copilot/Sol/medium |
+| `"variant":"medium"`（独立简单任务） | codex/6.3 Astra/medium | codex/Sol/medium |
+| `"variant":"xhigh"` | codex/6.3 Astra/xhigh | codex/Sol/medium |
 
-provider/model 分别填 ID，不拼成一个字段；variant 独立，不靠自然语言或 readiness 环境选模型。
-新任务显式 provider/model 但省略 variant 时，Sol 默认 max、Astra 默认 medium。
-两个模型均保留 context=400000、input=272000、output=128000，buffer=13600 和完整
-cost/capabilities/settings；均支持 low/medium/high/xhigh/max。
+provider、model 和 variant 分别填写。显式选模型且省略 variant 时，6.3 Astra 使用 high，6.2 Astra 使用 medium，6.2 Sol 使用 max。
+三款模型的本地配置均为 context=400000、input=272000、output=128000，压缩 buffer=13600，
+variants 为 low、medium、high、xhigh、max。
 
-launch 在接受前生成不可变、0600、仅含 env 引用的任务配置，固定主模型和同 Provider title/explore medium。
-task.json 只引用该不可变快照；同 key 按原输入摘要去重，续接复用保存选择；恢复不重新解释默认值。
-首次 ACP 初始化选择模型并在 prompt 前核对 model/effort 确认；明确失败或超过统一无进展时限
-沿原 outbox 报明确派发前失败，不发 prompt。task 不复制 prompt/完整注册；原私密输入须保留到通知封存。
+launch 在接受前生成不可变、0600、仅含 env 引用的任务配置。快照保存 `model.variant`，并将所选 variant
+声明的 `settings.reasoningEffort` 写入选定主模型的基础 settings，使官方 ACP 的首个业务请求使用任务档位。
+同 Provider 的 title/explore 仍显式选 Sol/medium，即使主模型也是 Sol。
+`task.json` 引用快照，同 key 按原输入摘要去重。续接复用保存选择，恢复沿原请求。
+派发前从原生 ACP 目录确认精确 provider/model 已选中且可用，随后发送一次业务 prompt。确认失败或超过统一
+无进展时限通过原 outbox 报派发前失败。原私密输入须保留到通知封存。
 status 显示 model/variant；续接只允许相同选择，省略时沿保存值。不迁移或自动替换 session。
 新任务只用 tasks-v3，旧目录不扫描或迁移，见 [当前持久格式](TASKS.md#当前持久格式)。
 
@@ -82,11 +86,10 @@ status 显示 model/variant；续接只允许相同选择，省略时沿保存�
 
 非空 OPENCODE_MODULE_CONFIG 优先于内置 profile，不补入内置 transport/compaction 默认。
 任务可用完整当前 OpenCode 配置中的
-model 默认值及其 env 引用；参数在私有快照覆盖主模型。外部配置的 agents 按原文保留，
-不注入内置 title/explore 路由，不修改原文件。模型须完整定义、支持请求 variant，否则失败。
-配置的原生 model 字符串/对象语法沿 pinned OpenCode；不是旧记录迁移。
-runtime_profile=none 无外部完整配置时，直接 ACP 保留显式 readiness 契约，任务 launch
-不支持不完整模型定义。`opencode --module-profile-info` 不读凭据或联系端点。
+model 默认值及其 env 引用。参数在私有快照覆盖主模型，`reasoningEffort` 取自所选 variant 的声明，
+variant ID 可以和 effort 值不同。原文件及其中的 agents 定义保留。模型须完整定义并支持请求 variant。
+配置的原生 model 字符串和对象语法沿用固定 OpenCode。`runtime_profile=none` 无外部配置时，直接 ACP
+遵循 OpenCode 原生行为，任务 launch 仍要求完整定义。`opencode --module-profile-info` 不读凭据或联系端点。
 
 本地 fixture 使用 pinned acpx、合成 ACP 和隔离正式 OpenCode/Responses/callback；
 真实服务的端点、访问权与持续健康由使用方核实；上述单次直接 API 验证由负责人完成，
@@ -94,16 +97,16 @@ runtime_profile=none 无外部完整配置时，直接 ACP 保留显式 readines
 
 ## 原生 agent 路由
 
-固定源码 `9291b46db483415e1c9bdaa72f8e48637e3f7b49` 的
-[`config/plugin/agent.ts`](https://github.com/Ricky-Hao/opencode/blob/9291b46db483415e1c9bdaa72f8e48637e3f7b49/packages/core/src/config/plugin/agent.ts)
+固定源码 `d98c6c183c72d0f9aa66108721b2a27c04936df2` 的
+[`config/plugin/agent.ts`](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/config/plugin/agent.ts)
 加载 `agents.<name>.model` 的 providerID/model/variant；
-[`tool/plugin/subagent.ts`](https://github.com/Ricky-Hao/opencode/blob/9291b46db483415e1c9bdaa72f8e48637e3f7b49/packages/core/src/tool/plugin/subagent.ts)
+[`tool/plugin/subagent.ts`](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/tool/plugin/subagent.ts)
 新建子任务按显式 model、agent.model、parent.model 的顺序选择。
-因此简单探索/调研使用现有 explore，默认 Sol/medium；general 继承父 session，普通主任务默认 max。
+简单探索或调研使用现有 explore，默认 6.2 Sol/medium。general 继承父 session，普通主任务默认 6.3 Astra/high。
 显式子任务模型仍优先；同一个子 session 的续接保留已选模型，不因 agent 默认变化切换。
 独立简单任务用 launch 的 `"variant":"medium"`，不增加难度识别或 task schema 字段。
 
-[`session/context.ts`](https://github.com/Ricky-Hao/opencode/blob/9291b46db483415e1c9bdaa72f8e48637e3f7b49/packages/core/src/session/context.ts)
+[`session/context.ts`](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/session/context.ts)
 的 selectTitle 使用 title.model 的显式 variant，失败可能退回主模型。
 compaction 保持 session model/agent。内置路由只在新 env 任务快照中跟随所选 Provider；
 外部完整配置和已有快照保留各自 agent 选择。

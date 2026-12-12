@@ -66,34 +66,38 @@ class ProfileTests(unittest.TestCase):
                 for value in forbidden:
                     self.assertNotIn(value, path.read_bytes(), path.name)
 
-    def test_two_model_snapshot_limits_and_policy(self):
+    def test_provider_model_catalogs_limits_and_policy(self):
         cfg = json.loads((fixtures.SCRIPTS / 'profile-env.json').read_text())
         self.assertEqual(set(cfg['providers']), {'copilot', 'codex'})
         provider = cfg['providers']['codex']
+        copilot = cfg['providers']['copilot']
         self.assertEqual(provider['package'], '@opencode/ai/providers/openai/responses')
         self.assertEqual(provider['env'], ['CODEX_API_KEY'])
         self.assertEqual(provider['settings'], {'baseURL': '{env:CODEX_BASE_URL}', 'apiKey': '{env:CODEX_API_KEY}',
                                                 'transport': 'websocket', 'compaction': {'type': 'native'}})
-        # Compare every behavioral field, including all metadata, to prevent Provider drift.
-        self.assertEqual({k: v for k, v in provider.items() if k not in ('name', 'env', 'settings')},
-                         {k: v for k, v in cfg['providers']['copilot'].items() if k not in ('name', 'env', 'settings')})
-        self.assertEqual(cfg['providers']['copilot']['settings'],
+        self.assertEqual({k: v for k, v in provider.items() if k not in ('name', 'env', 'settings', 'models')},
+                         {k: v for k, v in copilot.items() if k not in ('name', 'env', 'settings', 'models')})
+        self.assertEqual(copilot['settings'],
                          {'baseURL': '{env:COPILOT_BASE_URL}', 'apiKey': '{env:COPILOT_API_KEY}',
                           'transport': 'websocket', 'compaction': {'type': 'native'}})
-        self.assertEqual(cfg['providers']['copilot']['env'], ['COPILOT_API_KEY'])
+        self.assertEqual(copilot['env'], ['COPILOT_API_KEY'])
         models = provider['models']
-        self.assertEqual(set(models), {'gpt-6.2-sol', 'gpt-6.2-astra'})
+        legacy = {'gpt-6.2-sol', 'gpt-6.2-astra'}
+        self.assertEqual(set(models), legacy | {'gpt-6.3-astra'})
+        self.assertEqual(copilot['models'], models)
+        self.assertEqual(models['gpt-6.3-astra'], {**models['gpt-6.2-astra'], 'name': 'GPT-6.3 Astra',
+                                                  'settings': {'reasoningEffort': 'high'}})
         self.assertEqual(models['gpt-6.2-sol']['name'], 'GPT-6.2 Sol')
         self.assertEqual(models['gpt-6.2-astra']['name'], 'GPT-6.2 Astra')
-        # Only IDs and display names change from the reviewed pre-6.2 catalog.
-        original = copy.deepcopy(models)
+        # The shared models preserve the reviewed pre-6.2 metadata.
+        original = copy.deepcopy({name: models[name] for name in legacy})
         original['gpt-6.1-sol'] = original.pop('gpt-6.2-sol')
         original['gpt-6-astra'] = original.pop('gpt-6.2-astra')
         original['gpt-6.1-sol']['name'] = 'GPT-6.1 Sol'
         original['gpt-6-astra']['name'] = 'GPT-6 Astra'
         self.assertEqual(hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest(),
                          '6c8d5e4c904137afa2d806ebebd32ea33dd4b9f84052c63ff551db4c1daf159c')
-        self.assertEqual(cfg['model'], {'providerID': 'codex', 'model': 'gpt-6.2-sol', 'variant': 'max'})
+        self.assertEqual(cfg['model'], {'providerID': 'codex', 'model': 'gpt-6.3-astra', 'variant': 'high'})
         for name, model in models.items():
             with self.subTest(model=name):
                 self.assertEqual(model['limit'], {'context': 400000, 'input': 272000, 'output': 128000})
@@ -120,28 +124,30 @@ class ProfileTests(unittest.TestCase):
         sol = cfg['providers']['copilot']['models']['gpt-6.2-sol']
         variants = {variant['id']: variant['settings'] for variant in sol['variants']}
         self.assertEqual(variants[cfg['agents']['title']['model']['variant']], {'reasoningEffort': 'medium'})
-        self.assertEqual(variants[cfg['model']['variant']], {'reasoningEffort': 'max'})
         self.assertEqual(sol['settings'], {'reasoningEffort': 'max'})
 
     def test_saved_task_profiles_do_not_adopt_new_defaults(self):
         import runtime
         self.fixture.install()
         self.env.update(COPILOT_BASE_URL='https://copilot.example.invalid/v1', COPILOT_API_KEY='SYNTHETIC-COPILOT')
-        for provider, transport, native in (('codex', None, False), ('codex', 'websocket', False),
-                                            ('codex', 'websocket', True), ('copilot', None, False),
-                                            ('copilot', 'websocket', False)):
-            with self.subTest(provider=provider, transport=transport, native=native):
+        for provider, old_model, transport, native in (
+            ('codex', 'gpt-6.1-sol', None, False), ('codex', 'gpt-6.1-sol', 'websocket', False),
+            ('codex', 'gpt-6.2-sol', 'websocket', True), ('copilot', 'gpt-6.1-sol', None, False),
+            ('copilot', 'gpt-6.1-sol', 'websocket', False), ('copilot', 'gpt-6.2-sol', 'websocket', True),
+        ):
+            with self.subTest(provider=provider, model=old_model, transport=transport, native=native):
                 config = profiles.configuration(self.env, fixtures.SCRIPTS, provider)
-                # Historical task: old model/max and title/low, no explore override.
                 for definition in config['providers'].values():
-                    definition['models']['gpt-6.1-sol'] = definition['models'].pop('gpt-6.2-sol')
-                    definition['models']['gpt-6.1-sol']['settings']['reasoningEffort'] = 'max'
-                config['agents'] = {'title': {'model': {
-                    'providerID': provider, 'model': 'gpt-6.1-sol', 'variant': 'low'}}}
-                model = profiles.task_configuration(config, provider + '/gpt-6.1-sol', 'max')
-                for definition in config['providers'].values():
+                    definition['models'].pop('gpt-6.3-astra')
+                    definition['models'][old_model] = definition['models'].pop('gpt-6.2-sol')
                     definition['settings'].pop('compaction')
                     definition['settings'].pop('transport')
+                if old_model == 'gpt-6.1-sol':
+                    config['agents'] = {'title': {'model': {
+                        'providerID': provider, 'model': old_model, 'variant': 'low'}}}
+                model = profiles.task_configuration(config, provider + '/' + old_model, 'xhigh',
+                                                    route_agents=old_model == 'gpt-6.2-sol')
+                config['providers'][provider]['models'][old_model]['settings']['reasoningEffort'] = 'max'
                 settings = config['providers'][provider]['settings']
                 if transport:
                     settings['transport'] = transport
@@ -154,14 +160,19 @@ class ProfileTests(unittest.TestCase):
                     continued = runtime.launch_selection(self.fixture.bundle['config'], {'saved': saved})
                     fresh = runtime.launch_selection(self.fixture.bundle['config'], {'provider': provider})
                 self.assertEqual(continued, saved)
+                child = runtime.environment(self.env, self.root, arguments=['acp'], task=continued)
+                self.assertNotEqual(child['OPENCODE_CONFIG'], saved['modelConfig'])
+                effective = json.loads(Path(child['OPENCODE_CONFIG']).read_text())
+                config['providers'][provider]['models'][old_model]['settings']['reasoningEffort'] = 'xhigh'
+                self.assertEqual(effective, config)
                 self.assertEqual((path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes()), before)
                 self.assertNotEqual(fresh['modelConfig'], saved['modelConfig'])
                 current = json.loads(Path(fresh['modelConfig']).read_text())
                 for definition in current['providers'].values():
                     self.assertEqual(definition['settings']['transport'], 'websocket')
                     self.assertEqual(definition['settings']['compaction'], {'type': 'native'})
-                self.assertEqual(continued['model'], {'id': provider + '/gpt-6.1-sol', 'variant': 'max'})
-                self.assertEqual(fresh['model'], {'id': provider + '/gpt-6.2-sol', 'variant': 'max'})
+                self.assertEqual(continued['model'], {'id': provider + '/' + old_model, 'variant': 'xhigh'})
+                self.assertEqual(fresh['model'], {'id': provider + '/gpt-6.3-astra', 'variant': 'high'})
                 self.assertEqual(current['agents'], {name: {'model': {
                     'providerID': provider, 'model': 'gpt-6.2-sol', 'variant': 'medium'}} for name in ('title', 'explore')})
 
@@ -178,9 +189,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(actual['cwd'], str(self.base))
         self.assertEqual(child['PATH'], self.env['PATH'])
         self.assertEqual(child['CODEX_API_KEY'], self.env['CODEX_API_KEY'])
-        self.assertEqual(child['OPENCODE_ACP_REQUIRED_MODEL'], 'codex/gpt-6.2-sol')
-        self.assertEqual(child['OPENCODE_ACP_REQUIRED_VARIANT'], 'max')
-        self.assertEqual(child['OPENCODE_ACP_CATALOG_TIMEOUT_MS'], '30000')
+        self.assertFalse(any(name.startswith('OPENCODE_ACP_') for name in child))
         for name in self.env.keys() - {'OPENCODE_CONFIG_CONTENT'}:
             self.assertEqual(child[name], self.env[name], name)
         self.assertNotIn('OPENCODE_CONFIG_CONTENT', child)
@@ -279,7 +288,7 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             info = json.loads(result.stdout)
             self.assertEqual(info['source'], 'env')
-            self.assertEqual(info['model']['variant'], 'max')
+            self.assertEqual(info['model']['variant'], 'high')
             self.assertEqual(info['enabled_mcp'], [])
             self.assertEqual(info['required_environment_names'], ['CODEX_API_KEY', 'CODEX_BASE_URL'])
         self.assertFalse((self.root / 'runtime/module-profiles').exists())
@@ -291,15 +300,13 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(self.call().returncode, 0)  # Leave a prior generated profile to test isolation.
         external = self.base / 'external config.json'
         external.write_text(json.dumps({'model': 'external/model', 'providers': {}}))
-        env = dict(self.env, OPENCODE_MODULE_CONFIG=str(external), OPENCODE_ACP_REQUIRED_VARIANT='stale',
+        env = dict(self.env, OPENCODE_MODULE_CONFIG=str(external),
                    CONTEXT7_MCP_ENABLED='invalid')
         for tool in ('opencode', 'acpx'):
             result = self.call(tool, ['acp'] if tool == 'opencode' else ['opencode', 'exec', 'fixture'], env)
             self.assertEqual(result.returncode, 0, result.stderr)
             child = json.loads(result.stdout)['env']
             self.assertEqual(child['OPENCODE_CONFIG'], str(external))
-            self.assertEqual(child['OPENCODE_ACP_REQUIRED_MODEL'], 'external/model')
-            self.assertNotIn('OPENCODE_ACP_REQUIRED_VARIANT', child)
             self.assertEqual(child['CODEX_API_KEY'], env['CODEX_API_KEY'])
             self.assertEqual(child['CONTEXT7_MCP_ENABLED'], env['CONTEXT7_MCP_ENABLED'])
         self.assertEqual(json.loads(self.call(args=['--module-profile-info'], env=env).stdout)['source'], 'external')
@@ -314,8 +321,7 @@ class ProfileTests(unittest.TestCase):
         child = json.loads(result.stdout)['env']
         self.assertEqual(child['CODEX_API_KEY'], self.env['CODEX_API_KEY'])
         self.assertNotIn('OPENCODE_CONFIG', child)
-        self.assertNotIn('OPENCODE_ACP_REQUIRED_MODEL', child)
-        self.assertNotEqual(self.call().returncode, 0)
+        self.assertEqual(self.call().returncode, 0)
         self.assertEqual(json.loads(self.call(args=['--module-profile-info']).stdout)['source'], 'none')
 
     def test_concurrent_first_launch_publishes_content_without_lock_or_owner(self):
@@ -406,7 +412,7 @@ class ProfileTests(unittest.TestCase):
             return subprocess.run([str(self.root / 'bin/opencode-task'), '_selection'], input=json.dumps(request),
                                   env=self.env, cwd=self.base, capture_output=True, text=True)
         def run_profile(path):
-            return self.call(args=['--module-task', str(path), 'codex/gpt-6.2-sol', 'max', 'env', 'acp'])
+            return self.call(args=['--module-task', str(path), 'codex/gpt-6.3-astra', 'high', 'env', 'acp'])
         try:
             publisher.start()
             self.assertTrue(created.wait(10), 'publisher did not reach link/unlink window')
@@ -446,23 +452,23 @@ class ProfileTests(unittest.TestCase):
                 publisher.join(10)
             results.close()
 
-    def test_acpx_to_opencode_readiness_env_and_approve_defaults(self):
+    def test_acpx_to_opencode_native_config_and_approve_defaults(self):
         node_program = '''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 if sys.argv[1:] == ['--version']:
     print('v22.23.4')
 elif sys.argv[1].endswith('npm-cli.js'):
-    dest=Path('node_modules/acpx/dist');dest.mkdir(parents=True)
-    (dest/'cli.js').write_text('fixture only')
+    dest=Path('node_modules/acpx');dest.mkdir(parents=True)
+    (dest/'fixture-cli.js').write_text('fixture only')
+    (dest/'package.json').write_text('{"version":"0.24.0","bin":{"acpx":"fixture-cli.js"}}')
 elif sys.argv[-1] == '--version':
-    print('0.21.1')
+    print('0.24.0')
 elif sys.argv[1].endswith('task-cli.mjs'):
     assert sys.argv[2:] == ['recover']
 else:
     assert sys.argv[2:5] == ['--approve-all','--non-interactive-permissions','deny']
-    assert os.environ['OPENCODE_ACP_REQUIRED_MODEL'] == 'codex/gpt-6.2-sol'
-    assert os.environ['OPENCODE_ACP_REQUIRED_VARIANT'] == 'max'
+    assert Path(os.environ['OPENCODE_CONFIG']).is_file()
     for name in ('CONTEXT7_MCP_API_KEY', 'FIRECRAWL_MCP_API_KEY', 'UNLISTED_SERVICE_AUTH', 'HTTPS_PROXY'):
         assert name in os.environ
     config=json.loads((Path(os.environ['HOME'])/'.acpx/config.json').read_text())
@@ -486,7 +492,6 @@ else:
         self.assertEqual(actual['argv'], ['acp'])
         self.assertEqual(actual['cwd'], str(self.base))
         self.assertEqual(actual['env']['PATH'], self.env['PATH'])
-        self.assertEqual(actual['env']['OPENCODE_ACP_REQUIRED_VARIANT'], 'max')
         self.assertEqual(actual['env']['GITHUB_ACTIONS_MCP_AUTH_SCHEME'], 'Token')
         for name in self.env.keys() - {'OPENCODE_CONFIG_CONTENT'}:
             self.assertEqual(actual['env'][name], self.env[name], name)
@@ -536,16 +541,15 @@ else:
             task = runtime.launch_selection(settings, {'provider': 'copilot'})
         selected = task['model']
         child = runtime.environment(copilot, self.root, 'env', 'test-workspace', ['acp'], task)
-        self.assertEqual(child['OPENCODE_ACP_REQUIRED_MODEL'], 'copilot/gpt-6.2-sol')
+        self.assertEqual(child['OPENCODE_CONFIG'], task['modelConfig'])
         self.assertNotIn('CODEX_API_KEY', child)
-        self.assertEqual(selected, {'id': 'copilot/gpt-6.2-sol', 'variant': 'max'})
+        self.assertEqual(selected, {'id': 'copilot/gpt-6.3-astra', 'variant': 'high'})
         cfg = json.loads(Path(child['OPENCODE_CONFIG']).read_text())
         self.assertEqual(cfg['agents'], {name: {'model': {
             'providerID': 'copilot', 'model': 'gpt-6.2-sol', 'variant': 'medium'}} for name in ('title', 'explore')})
         second = runtime.environment(child, self.root, 'env', 'test-workspace', ['acp'], task)
         self.assertEqual(second['COPILOT_API_KEY'], copilot['COPILOT_API_KEY'])
-        self.assertEqual(second['OPENCODE_ACP_REQUIRED_MODEL'], selected['id'])
-        self.assertEqual(second['OPENCODE_ACP_REQUIRED_VARIANT'], 'max')
+        self.assertEqual(second['OPENCODE_CONFIG'], task['modelConfig'])
         self.assertNotIn('CODEX_API_KEY', second)
         with patch.dict(os.environ, copilot, clear=True):
             astra = runtime.launch_selection(settings, {'provider': 'copilot', 'model': 'gpt-6.2-astra'})
@@ -573,6 +577,9 @@ else:
         self.fixture.install()
         source = self.base / 'external.json'
         config = json.loads((fixtures.SCRIPTS / 'profile-env.json').read_text())
+        config['model'] = {'providerID': 'codex', 'model': 'gpt-6.2-sol', 'variant': 'max'}
+        config['providers']['copilot']['models']['gpt-6.2-sol']['variants'].append({
+            'id': 'deep', 'settings': {'reasoningEffort': 'xhigh'}})
         config['agents'] = {
             'title': {'model': 'codex/gpt-6.2-astra#high'},
             'explore': {'model': {'providerID': 'codex', 'model': 'gpt-6.2-sol', 'variant': 'low'}}}
@@ -587,16 +594,18 @@ else:
                'EXTERNAL_AUTH_TOKEN': 'SYNTHETIC-EXTERNAL', 'CONTEXT7_MCP_API_KEY': 'SYNTHETIC-DISABLED'}
         with patch.dict(os.environ, env, clear=True):
             task = runtime.launch_selection({**self.fixture.bundle['config'], 'install_root': str(self.root)},
-                                            {'provider': 'copilot'})
+                                            {'provider': 'copilot', 'variant': 'deep'})
         self.assertEqual(task['modelProfile'], 'external')
         del env['OPENCODE_MODULE_CONFIG']
         restored = runtime.environment(env, self.root, 'env', 'test-workspace', ['acp'], task)
         for name, value in env.items():
             self.assertEqual(restored[name], value, name)
         self.assertNotIn('CODEX_API_KEY', restored)
-        self.assertEqual(restored['OPENCODE_ACP_REQUIRED_MODEL'], 'copilot/gpt-6.2-sol')
+        self.assertEqual(restored['OPENCODE_CONFIG'], task['modelConfig'])
         snapshot = json.loads(Path(restored['OPENCODE_CONFIG']).read_text())
         self.assertEqual(snapshot['agents'], config['agents'])
+        self.assertEqual(snapshot['model'], {'providerID': 'copilot', 'model': 'gpt-6.2-sol', 'variant': 'deep'})
+        self.assertEqual(snapshot['providers']['copilot']['models']['gpt-6.2-sol']['settings']['reasoningEffort'], 'xhigh')
         for definition in snapshot['providers'].values():
             self.assertNotIn('compaction', definition['settings'])
             self.assertNotIn('transport', definition['settings'])
@@ -609,13 +618,14 @@ else:
         for provider in ('codex', 'copilot'):
             env = {'PATH': '/usr/bin:/bin', provider.upper() + '_BASE_URL': 'https://fixture.example.invalid/v1',
                    provider.upper() + '_API_KEY': 'SYNTHETIC'}
-            for model, variant in (('gpt-6.2-sol', None), ('gpt-6.2-astra', None),
-                                   ('gpt-6.2-sol', 'medium'), ('gpt-6.2-sol', 'xhigh'), ('gpt-6.2-astra', 'high')):
+            for model, variant, expected in (('gpt-6.2-sol', None, 'max'), ('gpt-6.2-astra', None, 'medium'),
+                                             ('gpt-6.3-astra', None, 'high'), ('gpt-6.2-sol', 'medium', 'medium'),
+                                             ('gpt-6.2-sol', 'xhigh', 'xhigh'), ('gpt-6.2-astra', 'high', 'high'),
+                                             ('gpt-6.3-astra', 'medium', 'medium')):
                 with self.subTest(provider=provider, model=model, variant=variant), patch.dict(os.environ, env, clear=True):
                     request = {'provider': provider, 'model': model, **({'variant': variant} if variant else {})}
                     task = runtime.launch_selection(settings, request)
-                    self.assertEqual(task['model'], {'id': provider + '/' + model,
-                        'variant': variant or ('max' if model == 'gpt-6.2-sol' else 'medium')})
+                    self.assertEqual(task['model'], {'id': provider + '/' + model, 'variant': expected})
                     config = json.loads(Path(task['modelConfig']).read_text())
                     self.assertEqual(config['agents'], {name: {'model': {
                         'providerID': provider, 'model': 'gpt-6.2-sol', 'variant': 'medium'}} for name in ('title', 'explore')})

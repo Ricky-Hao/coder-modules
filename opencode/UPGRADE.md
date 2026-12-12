@@ -1,47 +1,68 @@
 # 当前 pin 与保留的历史证据
 
-源码交付与运行环境升级分开。当前 pin 为 OpenCode v2.2.0-ricky.1、私有 Node 22.23.4、
-acpx 0.21.1。合并/推送模块不替换真实 toolset，不激活模板或重启 Workspace。
-当前 CLI、数据边界和恢复契约以 [TASKS.md](TASKS.md) 为准；不承诺以前的代码/用法兼容。
-全部现有任务、session、cache、旧安装版本和其他目录保留，无自动迁移/删除/业务重放。
+源码交付与运行环境升级分开。当前 pin 为官方 OpenCode v2.5.1、私有 Node 22.23.4、
+npm acpx 0.24.0。当前 CLI、数据边界和恢复契约见 [TASKS.md](TASKS.md)。
+模块保留现有任务、session、cache、旧安装版本和其他目录。
 
 ## 精确发行输入
 
-[公开 prerelease](https://github.com/Ricky-Hao/opencode/releases/tag/v2.2.0-ricky.1)
-tag 指向 `9291b46db483415e1c9bdaa72f8e48637e3f7b49`，基于 upstream v2.2.0
-`1097e2668b1e08ad63bdf0b1c4860b9bc01e420c`，Bun 1.4.4 构建。
-tag CI run 40654819290 attempt 1 成功；不是 latest 或本地 dirty 构建。
+`anomalyco/opencode` 的正式 tag `v2.5.1` 指向 `d98c6c183c72d0f9aa66108721b2a27c04936df2`。
+安装从该 tag 下载固定 Linux x64 baseline 资产。[官方发行页](https://github.com/anomalyco/opencode/releases/tag/v2.5.1) · [发行包](https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64-baseline.tar.gz)
 
 ```hcl
 release = {
-  tag    = "v2.2.0-ricky.1"
-  asset  = "opencode-linux-x64-baseline-v2.2.0-ricky.1.tar.gz"
-  sha256 = "09ed8c564754413a7296c12ce147c4b60d98456dc3815db71b399e093ad7ddcd"
+  tag    = "v2.5.1"
+  asset  = "opencode-linux-x64-baseline.tar.gz"
+  sha256 = "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
 }
 ```
 
-archive 仅含 opencode、MIT LICENSE、metadata.json；内外 metadata 相同、source_dirty=false，
-tag/commit 精确匹配。metadata SHA256 为
-`1ff846468bf8296c6da8274d2d937829b56917ba7a948bf9fb400d700ee9989a`，binary SHA256 为
-`444fdfcef16e7e183071bdefd9620cc9af5c3796a1037cf15ca2bbfb8c43bf75`。
+发行包仅含 `opencode`，其 SHA256 为 `68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b`，
+`--version` 返回 `opencode v2.5.1`。安装校验发行包摘要、成员类型和路径、运行版本及安装清单。
 Node linux-x64 tar.xz SHA256 为
 `1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce`。
-exact npm lock 保留；不升级全局 Node/npm。
+npm lock 固定 acpx 及依赖。官方 OpenCode 二进制与 npm acpx 均原样安装。
 
 ## 版本维护边界
 
-原生 acpx 共享执行、watch cursor/request ID 和 session 队列仍使用公共 runtime。
-私有 `ipc-BbYFsKOj.js` 仅保留请求级取消的 socket/generation 身份校验，wire format 固定于 0.21.1，
-升级必须重验。请求级取消避开原生 helper 的 owner 清理回退；不调用 session-wide cancel。
-OpenCode model/effort 控制不补齐 acpx 请求/profile/effort 的原子绑定，续接切换仍拒绝。
-新任务默认 codex/Sol/max、同 Provider title/low；四变量契约见 [PROVIDERS.md](PROVIDERS.md)。
+acpx 共享执行、journal cursor/request ID 和 session 队列使用公开 runtime。原 worker 持有
+`startTurn` 返回的 turn，通过 `turn.cancel()` 取消原请求。恢复进程只观察原请求，取消意图保留在磁盘。
+任务在私有快照固定主模型和档位，原生 ACP 确认精确模型后派发一次业务 prompt。
+新任务默认 `codex/gpt-6.3-astra/high`，仅指定 copilot 时为 `copilot/gpt-6.3-astra/high`。
+title 和 explore 使用同 Provider 的 6.2 Sol/medium。四变量契约见 [PROVIDERS.md](PROVIDERS.md)。
+
+## 升级验证与回退
+
+验证发行 pin 时，核对正式 tag、下载资产 SHA256、成员和运行版本，再用隔离配置执行
+[TASKS.md 中的回环命令](TASKS.md#verification-and-rollout-boundary)。升级用例从此模块的旧基线
+`61d6272543dd6a6c5849d73d83eada7e752f3553`、旧固定二进制 `v2.2.0-ricky.1` 和 acpx 0.21.1
+创建合成会话，切到官方二进制和 acpx 0.24.0 后核对原 session、历史、主请求档位和回调。
+取用旧二进制时核对 SHA256
+`444fdfcef16e7e183071bdefd9620cc9af5c3796a1037cf15ca2bbfb8c43bf75`。
+
+```sh
+legacy_dir=/private/fixture/old
+base=61d6272543dd6a6c5849d73d83eada7e752f3553
+for file in package.json package-lock.json; do
+  git show "${base}:opencode/scripts/$file" > "$legacy_dir/$file" || exit
+done
+npm --prefix "$legacy_dir" ci --ignore-scripts --no-audit --no-fund
+```
+
+中心规则回环同时检查 Responses 的 `instructions` 和 `developer` 消息。测试核对原 session 下一轮
+和新 session 的指令更新，并通过原生工具实际读取 Skill 及其引用文件。
+
+旧 active 路径仍可用于安装失败回退，doctor 可按旧清单校验其 metadata 和二进制。已有任务数据和旧
+OpenCode 数据库留在原位置。存在 `runtime/data/opencode/opencode-ricky.db` 时，模块通过原生
+`OPENCODE_DB` 继续使用该库，并尊重调用方显式选择的数据库。全新安装使用官方默认 `opencode.db`。
+OpenCode 打开数据库后的向下兼容需要独立验证。[官方数据库路径实现](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/cli/src/database-path.ts)
 
 ## 轻量控制层边界
 
 每任务一个自建控制进程，删除监护/替换 worker、心跳、owner 健康推断和多阶段健康计时。
 统一无原请求事件默认 900 秒，超时通知后继续观察并另存晚到 canonical 结果。
-安装不自动 recover；Git 准备中断保留现场并拒绝自动续完。当前持久格式为 version=2，
-旧数据原字节保留，不迁移。删除旧保证不等于查明下列历史失败原因。
+任务恢复通过显式 `recover` 触发。Git 准备中断时保留现场。当前任务保存在 `runtime/tasks-v3`，
+记录格式为 `version: 3`。旧数据原字节保留。
 
 ## 前轮隔离验证与保留失败
 
